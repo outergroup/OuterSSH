@@ -43,6 +43,7 @@
 #include "libssh2_priv.h"
 #include "comp.h"
 #include "mac.h"
+#include <stdatomic.h>
 #include <stddef.h>
 #include <assert.h>
 
@@ -2414,6 +2415,17 @@ kex_method_curve25519_cleanup
         key_state->data = NULL;
     }
 
+#if LIBSSH2_MLKEM768
+    _libssh2_mlkem768_free(key_state->mlkem768_private_key);
+    key_state->mlkem768_private_key = NULL;
+#endif
+
+    if(key_state->hybrid_request) {
+        LIBSSH2_FREE(session, key_state->hybrid_request);
+        key_state->hybrid_request = NULL;
+        key_state->hybrid_request_len = 0;
+    }
+
     curve25519_exchange_state_cleanup(session, &key_state->exchange_state);
 
 }
@@ -2434,9 +2446,13 @@ kex_method_curve25519_key_exchange
     int rc;
     unsigned char *s = NULL;
 
+    int hybrid = !strcmp(session->kex->name, "mlkem768x25519-sha256");
+
     rc = strcmp(session->kex->name, "curve25519-sha256@libssh.org");
     if(rc)
         rc = strcmp(session->kex->name, "curve25519-sha256");
+    if(rc && hybrid)
+        rc = 0;
 
     if(rc) {
         ret = _libssh2_error(session, -1,
@@ -2453,6 +2469,38 @@ kex_method_curve25519_key_exchange
                              "Unable to create private key");
         goto failed;
     }
+
+#if LIBSSH2_MLKEM768
+    if(hybrid) {
+        size_t client_len = LIBSSH2_MLKEM768_PUBLIC_LEN + LIBSSH2_ED25519_KEY_LEN;
+        key_state->hybrid_request_len = client_len + 5;
+        key_state->hybrid_request = LIBSSH2_ALLOC(session,
+                                                  key_state->hybrid_request_len);
+        if(!key_state->hybrid_request) {
+            ret = _libssh2_error(session, LIBSSH2_ERROR_ALLOC,
+                                 "Unable to allocate hybrid key exchange "
+                                 "request");
+            goto failed;
+        }
+        s = key_state->hybrid_request;
+        *s++ = SSH2_MSG_KEX_ECDH_INIT;
+        _libssh2_htonu32(s, (uint32_t)client_len);
+        s += 4;
+        if(_libssh2_mlkem768_new(&key_state->mlkem768_private_key, s)) {
+            ret = _libssh2_error(session, LIBSSH2_ERROR_KEX_FAILURE,
+                                 "Unable to create ML-KEM-768 key");
+            goto failed;
+        }
+        memcpy(s + LIBSSH2_MLKEM768_PUBLIC_LEN,
+               key_state->curve25519_public_key, LIBSSH2_ED25519_KEY_LEN);
+
+        _libssh2_debug((session, LIBSSH2_TRACE_KEX,
+                       "Initiating mlkem768x25519 SHA2"));
+        return send_exchange_packet(exchange, key_state->hybrid_request,
+                                    key_state->hybrid_request_len,
+                                    curve25519_init_written);
+    }
+#endif
 
     key_state->request[0] = SSH2_MSG_KEX_ECDH_INIT;
     s = key_state->request + 1;
@@ -2476,6 +2524,47 @@ static int curve25519_init_written(LIBSSH2_SESSION *session, OLIBSSHKeyExchange 
         &key_state->data, &key_state->data_len, curve25519_reply_received);
 }
 
+#if LIBSSH2_MLKEM768
+/* K = SHA256(K_PQ || K_CL), encoded as a string (draft-ietf-sshm-mlkem-hybrid-kex). */
+static int mlkem768x25519_shared_secret(LIBSSH2_SESSION *session,
+    OLIBSSHKeyExchange *exchange, const unsigned char *server_public_key)
+{
+    key_exchange_state_low_t *key_state = &exchange->state->key_state;
+    kmdhgGPshakex_state_t *exchange_state = &key_state->exchange_state;
+    unsigned char secrets[LIBSSH2_MLKEM768_SHARED_LEN + LIBSSH2_ED25519_KEY_LEN];
+    size_t classical_len = (size_t)_libssh2_bn_bytes(exchange_state->k);
+    libssh2_sha256_ctx ctx;
+    int rc = -1;
+
+    memset(secrets, 0, sizeof(secrets));
+    if(classical_len > LIBSSH2_ED25519_KEY_LEN)
+        goto done;
+    if(_libssh2_mlkem768_decapsulate(key_state->mlkem768_private_key,
+                                     server_public_key, secrets))
+        goto done;
+    if(classical_len &&
+       _libssh2_bn_to_bin(exchange_state->k,
+                          secrets + sizeof(secrets) - classical_len))
+        goto done;
+
+    exchange_state->k_value_len = 4 + SHA256_DIGEST_LENGTH;
+    exchange_state->k_value = LIBSSH2_ALLOC(session,
+                                            exchange_state->k_value_len);
+    if(!exchange_state->k_value)
+        goto done;
+    _libssh2_htonu32(exchange_state->k_value, SHA256_DIGEST_LENGTH);
+    if(!libssh2_sha256_init(&ctx) ||
+       !libssh2_sha256_update(ctx, secrets, sizeof(secrets)) ||
+       !libssh2_sha256_final(ctx, exchange_state->k_value + 4))
+        goto done;
+    rc = 0;
+
+done:
+    _libssh2_explicit_zero(secrets, sizeof(secrets));
+    return rc;
+}
+#endif
+
 static int curve25519_reply_received(LIBSSH2_SESSION *session, OLIBSSHKeyExchange *exchange)
 {
     unsigned char *public_key = exchange->state->key_state.curve25519_public_key;
@@ -2484,9 +2573,21 @@ static int curve25519_reply_received(LIBSSH2_SESSION *session, OLIBSSHKeyExchang
     unsigned char *data = exchange->state->key_state.data;
     size_t data_len = exchange->state->key_state.data_len;
     unsigned char *private_key = exchange->state->key_state.curve25519_private_key;
+    size_t expected_server_public_key_len = LIBSSH2_ED25519_KEY_LEN;
+#if LIBSSH2_MLKEM768
+    int hybrid = exchange->state->key_state.hybrid_request != NULL;
+#endif
     int rc;
     int ret = 0;
     exchange_state->k = _libssh2_bn_init();
+#if LIBSSH2_MLKEM768
+    if(hybrid) {
+        public_key = exchange->state->key_state.hybrid_request + 5;
+        public_key_len = exchange->state->key_state.hybrid_request_len - 5;
+        expected_server_public_key_len = LIBSSH2_MLKEM768_CIPHERTEXT_LEN +
+                                         LIBSSH2_ED25519_KEY_LEN;
+    }
+#endif
     /* parse INIT reply data */
     unsigned char *server_public_key, *server_host_key;
     size_t server_public_key_len, hostkey_len;
@@ -2626,7 +2727,7 @@ static int curve25519_reply_received(LIBSSH2_SESSION *session, OLIBSSHKeyExchang
         goto failed;
     }
 
-    if(server_public_key_len != LIBSSH2_ED25519_KEY_LEN) {
+    if(server_public_key_len != expected_server_public_key_len) {
         ret = _libssh2_error(session, LIBSSH2_ERROR_HOSTKEY_INIT,
                              "Unexpected curve25519 server "
                              "public key length");
@@ -2643,12 +2744,27 @@ static int curve25519_reply_received(LIBSSH2_SESSION *session, OLIBSSHKeyExchang
 
     /* Compute the shared secret K */
     rc = _libssh2_curve25519_gen_k(&exchange_state->k, private_key,
-                                   server_public_key);
+                                   server_public_key +
+                                   (server_public_key_len -
+                                    LIBSSH2_ED25519_KEY_LEN));
     if(rc) {
         ret = _libssh2_error(session, LIBSSH2_ERROR_KEX_FAILURE,
                              "Unable to create curve25519 shared secret");
         goto failed;
     }
+
+#if LIBSSH2_MLKEM768
+    if(hybrid) {
+        rc = mlkem768x25519_shared_secret(session, exchange, server_public_key);
+        if(rc) {
+            ret = _libssh2_error(session, LIBSSH2_ERROR_KEX_FAILURE,
+                                 "Unable to create mlkem768x25519 shared "
+                                 "secret");
+            goto failed;
+        }
+        goto verify_hash;
+    }
+#endif
 
     exchange_state->k_value_len = _libssh2_bn_bytes(exchange_state->k) + 5;
     if(_libssh2_bn_bits(exchange_state->k) % 8) {
@@ -2682,7 +2798,9 @@ static int curve25519_reply_received(LIBSSH2_SESSION *session, OLIBSSHKeyExchang
         }
     }
 
-    /*/ verify hash */
+#if LIBSSH2_MLKEM768
+verify_hash:
+#endif
     LIBSSH2_KEX_METHOD_EC_SHA_HASH_CREATE_VERIFY(256);
 
     if(rc) {
@@ -3033,6 +3151,16 @@ kex_method_ssh_curve25519_sha256 = {
 };
 #endif
 
+#if LIBSSH2_CURVE25519 && LIBSSH2_MLKEM768
+static const LIBSSH2_KEX_METHOD
+kex_method_mlkem768x25519_sha256 = {
+    "mlkem768x25519-sha256",
+    kex_method_curve25519_key_exchange,
+    kex_method_curve25519_cleanup,
+    LIBSSH2_KEX_METHOD_FLAG_REQ_SIGN_HOSTKEY,
+};
+#endif
+
 /* this kex method signals that client can receive extensions
  * as described in https://datatracker.ietf.org/doc/html/rfc8308
 */
@@ -3053,7 +3181,10 @@ kex_method_strict_client_extension = {
     0,
 };
 
-static const LIBSSH2_KEX_METHOD *libssh2_kex_methods[] = {
+static const LIBSSH2_KEX_METHOD *all_kex_methods[] = {
+#if LIBSSH2_CURVE25519 && LIBSSH2_MLKEM768
+    &kex_method_mlkem768x25519_sha256,
+#endif
 #if LIBSSH2_CURVE25519
     &kex_method_ssh_curve25519_sha256,
     &kex_method_ssh_curve25519_sha256_libssh,
@@ -3076,6 +3207,23 @@ static const LIBSSH2_KEX_METHOD *libssh2_kex_methods[] = {
     &kex_method_strict_client_extension,
     NULL
 };
+
+/* The hybrid method leads all_kex_methods; leave it out when the platform
+   cryptography lacks ML-KEM-768. */
+static const LIBSSH2_KEX_METHOD **kex_methods(void)
+{
+#if LIBSSH2_CURVE25519 && LIBSSH2_MLKEM768
+    static atomic_int availability;
+    int state = atomic_load_explicit(&availability, memory_order_relaxed);
+    if(!state) {
+        state = _libssh2_mlkem768_available() ? 1 : 2;
+        atomic_store_explicit(&availability, state, memory_order_relaxed);
+    }
+    if(state == 2)
+        return all_kex_methods + 1;
+#endif
+    return all_kex_methods;
+}
 
 typedef struct _LIBSSH2_COMMON_METHOD
 {
@@ -3164,7 +3312,7 @@ static int kexinit(LIBSSH2_SESSION *session, OLIBSSHKeyExchange *exchange)
     uint32_t lang_cs_len, lang_sc_len;
 
     kex_len =
-        LIBSSH2_METHOD_PREFS_LEN(session->kex_prefs, libssh2_kex_methods);
+        LIBSSH2_METHOD_PREFS_LEN(session->kex_prefs, kex_methods());
     hostkey_len =
         LIBSSH2_METHOD_PREFS_LEN(session->hostkey_prefs,
                                  libssh2_hostkey_methods());
@@ -3215,7 +3363,7 @@ static int kexinit(LIBSSH2_SESSION *session, OLIBSSHKeyExchange *exchange)
        inefficient from a CPU standpoint, but it saves multiple
        malloc/realloc calls */
     LIBSSH2_METHOD_PREFS_STR(s, kex_len, session->kex_prefs,
-                             libssh2_kex_methods);
+                             kex_methods());
     LIBSSH2_METHOD_PREFS_STR(s, hostkey_len, session->hostkey_prefs,
                              libssh2_hostkey_methods());
     LIBSSH2_METHOD_PREFS_STR(s, crypt_cs_len, session->local.crypt_prefs,
@@ -3443,7 +3591,7 @@ static int kex_agree_kex_hostkey(LIBSSH2_SESSION * session, unsigned char *kex,
                                  size_t kex_len, unsigned char *hostkey,
                                  size_t hostkey_len)
 {
-    const LIBSSH2_KEX_METHOD **kexp = libssh2_kex_methods;
+    const LIBSSH2_KEX_METHOD **kexp = kex_methods();
     unsigned char *s;
     const unsigned char *strict =
         (const unsigned char *)"kex-strict-s-v00@openssh.com";
@@ -3821,7 +3969,7 @@ libssh2_session_method_pref(LIBSSH2_SESSION * session, int method_type,
     switch(method_type) {
     case LIBSSH2_METHOD_KEX:
         prefvar = &session->kex_prefs;
-        mlist = (const LIBSSH2_COMMON_METHOD **)libssh2_kex_methods;
+        mlist = (const LIBSSH2_COMMON_METHOD **)kex_methods();
         break;
 
     case LIBSSH2_METHOD_HOSTKEY:
@@ -3974,7 +4122,7 @@ LIBSSH2_API int libssh2_session_supported_algs(LIBSSH2_SESSION* session,
 
     switch(method_type) {
     case LIBSSH2_METHOD_KEX:
-        mlist = (const LIBSSH2_COMMON_METHOD **)libssh2_kex_methods;
+        mlist = (const LIBSSH2_COMMON_METHOD **)kex_methods();
         break;
 
     case LIBSSH2_METHOD_HOSTKEY:

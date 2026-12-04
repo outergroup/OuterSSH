@@ -390,6 +390,51 @@ func sharedAppleEC(_ kind: Int32, _ privateBytes: UnsafeRawPointer, _ privateCou
     } catch { return -1 }
 }
 
+@available(macOS 26.0, iOS 26.0, *)
+private final class AppleMLKEMKey {
+    let key: MLKEM768.PrivateKey
+    init(_ key: MLKEM768.PrivateKey) { self.key = key }
+}
+
+@_cdecl("olibssh_apple_mlkem768_available")
+func appleMLKEM768Available() -> Int32 {
+    if #available(macOS 26.0, iOS 26.0, *) { return 1 }
+    return 0
+}
+
+@_cdecl("olibssh_apple_mlkem768_generate")
+func generateAppleMLKEM768(_ publicBytes: UnsafeMutableRawPointer) -> UnsafeMutableRawPointer? {
+    guard #available(macOS 26.0, iOS 26.0, *) else { return nil }
+    do {
+        let key = try MLKEM768.PrivateKey.generate()
+        let publicKey = key.publicKey.rawRepresentation
+        guard publicKey.count == 1184 else { return nil }
+        publicKey.copyBytes(to: publicBytes.assumingMemoryBound(to: UInt8.self), count: publicKey.count)
+        return Unmanaged.passRetained(AppleMLKEMKey(key)).toOpaque()
+    } catch { return nil }
+}
+
+@_cdecl("olibssh_apple_mlkem768_decapsulate")
+func decapsulateAppleMLKEM768(_ pointer: UnsafeMutableRawPointer, _ ciphertext: UnsafeRawPointer,
+                              _ output: UnsafeMutableRawPointer) -> Int32 {
+    guard #available(macOS 26.0, iOS 26.0, *) else { return -1 }
+    do {
+        let key = Unmanaged<AppleMLKEMKey>.fromOpaque(pointer).takeUnretainedValue().key
+        let secret = try key.decapsulate(borrowedData(ciphertext, 1088))
+        return secret.withUnsafeBytes { bytes in
+            guard bytes.count == 32, let baseAddress = bytes.baseAddress else { return -1 }
+            output.copyMemory(from: baseAddress, byteCount: bytes.count)
+            return 0
+        }
+    } catch { return -1 }
+}
+
+@_cdecl("olibssh_apple_mlkem768_free")
+func freeAppleMLKEM768(_ pointer: UnsafeMutableRawPointer) {
+    guard #available(macOS 26.0, iOS 26.0, *) else { return }
+    Unmanaged<AppleMLKEMKey>.fromOpaque(pointer).release()
+}
+
 private final class ApplePacketKey {
     let key: SymmetricKey
     init(_ bytes: UnsafeRawPointer, _ count: Int) { key = SymmetricKey(data: UnsafeRawBufferPointer(start: bytes, count: count)) }

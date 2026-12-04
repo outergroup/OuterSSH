@@ -5356,4 +5356,77 @@ _libssh2_supported_key_sign_algorithms(LIBSSH2_SESSION *session,
     return NULL;
 }
 
+#if LIBSSH2_MLKEM768
+
+int
+_libssh2_mlkem768_available(void)
+{
+    EVP_KEM *kem = EVP_KEM_fetch(NULL, "ML-KEM-768", NULL);
+    EVP_KEYMGMT *keymgmt = EVP_KEYMGMT_fetch(NULL, "ML-KEM-768", NULL);
+    int available = kem && keymgmt;
+    EVP_KEM_free(kem);
+    EVP_KEYMGMT_free(keymgmt);
+    return available;
+}
+
+int
+_libssh2_mlkem768_new(void **private_key,
+                      unsigned char public_key[LIBSSH2_MLKEM768_PUBLIC_LEN])
+{
+    EVP_PKEY_CTX *ctx;
+    EVP_PKEY *key = NULL;
+    size_t length = 0;
+
+    *private_key = NULL;
+    ctx = EVP_PKEY_CTX_new_from_name(NULL, "ML-KEM-768", NULL);
+    if(!ctx)
+        return -1;
+    if(EVP_PKEY_keygen_init(ctx) <= 0 || EVP_PKEY_generate(ctx, &key) <= 0) {
+        EVP_PKEY_CTX_free(ctx);
+        return -1;
+    }
+    EVP_PKEY_CTX_free(ctx);
+
+    if(EVP_PKEY_get_octet_string_param(key, OSSL_PKEY_PARAM_PUB_KEY,
+                                       public_key,
+                                       LIBSSH2_MLKEM768_PUBLIC_LEN,
+                                       &length) != 1 ||
+       length != LIBSSH2_MLKEM768_PUBLIC_LEN) {
+        EVP_PKEY_free(key);
+        return -1;
+    }
+
+    *private_key = key;
+    return 0;
+}
+
+int
+_libssh2_mlkem768_decapsulate(void *private_key,
+    const unsigned char ciphertext[LIBSSH2_MLKEM768_CIPHERTEXT_LEN],
+    unsigned char shared_secret[LIBSSH2_MLKEM768_SHARED_LEN])
+{
+    EVP_PKEY_CTX *ctx;
+    size_t length = LIBSSH2_MLKEM768_SHARED_LEN;
+    int rc = -1;
+
+    ctx = EVP_PKEY_CTX_new_from_pkey(NULL, (EVP_PKEY *)private_key, NULL);
+    if(!ctx)
+        return -1;
+    if(EVP_PKEY_decapsulate_init(ctx, NULL) > 0 &&
+       EVP_PKEY_decapsulate(ctx, shared_secret, &length, ciphertext,
+                            LIBSSH2_MLKEM768_CIPHERTEXT_LEN) > 0 &&
+       length == LIBSSH2_MLKEM768_SHARED_LEN)
+        rc = 0;
+    EVP_PKEY_CTX_free(ctx);
+    return rc;
+}
+
+void
+_libssh2_mlkem768_free(void *private_key)
+{
+    EVP_PKEY_free((EVP_PKEY *)private_key);
+}
+
+#endif /* LIBSSH2_MLKEM768 */
+
 #endif /* LIBSSH2_OPENSSL || LIBSSH2_WOLFSSL */

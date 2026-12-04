@@ -683,6 +683,31 @@ OUTERSSH_PRODUCTS_DIR=/path/to/Build/Products/Debug \
 Run `bash OuterLoop/Scripts/test_otqueue_contract.sh` on macOS to test the scheduling
 contract and Apple's per-job autorelease pool under sanitizers.
 
+## Post-quantum key exchange
+
+OuterSSH prefers `mlkem768x25519-sha256`, the ML-KEM-768/X25519 hybrid that
+OpenSSH 10 uses by default, and falls back to the classical methods when the server
+does not offer it. ML-KEM-768 comes from the platform's cryptography wherever the
+platform provides it. Android has no public ML-KEM API, so Android builds alone
+compile a bundled implementation:
+
+| Backend | ML-KEM-768 source | Available on |
+| --- | --- | --- |
+| Apple | CryptoKit `MLKEM768` | macOS 26 and iOS 26 or later |
+| Windows | CNG `ML-KEM` (`BCryptDecapsulate` resolved at run time) | Windows versions whose CNG has ML-KEM |
+| OpenSSL | `ML-KEM-768` from the loaded providers | OpenSSL 3.5 or later at run time |
+| Android | Bundled `platform/android/libcrux_mlkem768_sha3.h` | Every supported version |
+
+Availability is checked once per process; when it is missing, the method is left out
+of KEXINIT. The vendored OpenSSL is configured with `no-ml-kem`, so Apple and Android
+builds that select the OpenSSL backend do not offer it.
+
+`libcrux_mlkem768_sha3.h` is OpenSSH's unmodified extraction of Cryspen's formally
+verified libcrux ML-KEM-768 and SHA-3 (MIT license, copyright 2024 Cryspen), taken
+from openssh-portable tag `V_10_2_P1` (SHA-256 `c567fa102ccf59ddda657b2bb328b73ff98d0071fcea382b3a997ae430ed7bf9`).
+`platform/android/AndroidMLKEM.c` wraps it for the Android backend, with key-generation
+randomness from the platform's `SecureRandom`. Only the Android crypto backend compiles it.
+
 ## Apple crypto backend
 
 Apple builds accept `OUTERSSH_CRYPTO_BACKEND=apple` (default) or `openssl`.
@@ -713,7 +738,7 @@ make comparisons easier, but changing the backend in the same path is supported.
 No export-compliance declarations or shipping defaults are changed by this option.
 
 The Apple backend calls public OS APIs only: CryptoKit for AES-GCM, Curve25519,
-Ed25519 and elliptic-curve operations; CommonCrypto for AES-CTR, hashes and HMAC;
+Ed25519, ML-KEM-768 and elliptic-curve operations; CommonCrypto for AES-CTR, hashes and HMAC;
 and Security for RSA, ECDSA digest signatures and secure random bytes. It does not
 build or link OpenSSL, bundled Blowfish, bcrypt, or the OpenSSH ChaCha construction.
 SSH framing, key encoding, and SSH's hash-based key derivation remain in OuterSSH.
@@ -724,7 +749,7 @@ the macOS 27 in-place APIs used by the separate benchmark experiment.
 | Capability | Apple backend |
 | --- | --- |
 | Packet ciphers | AES-128/256-GCM; AES-128/192/256-CTR |
-| Key exchange | Curve25519 (both SSH names); ECDH NIST P-256/384/521 |
+| Key exchange | ML-KEM-768/X25519 hybrid (macOS/iOS 26+); Curve25519 (both SSH names); ECDH NIST P-256/384/521 |
 | Host signatures | Ed25519, ECDSA P-256/384/521, RSA SHA-256/512 |
 | MACs | SHA-2 HMAC, including encrypt-then-MAC; existing SHA-1 HMAC compatibility |
 | Private-key files | Unencrypted OpenSSH Ed25519/ECDSA/RSA, RSA PKCS#1 PEM, CryptoKit-supported EC PEM |
@@ -754,7 +779,7 @@ OUTERSSH_CRYPTO_BACKEND=apple \
     bash OuterLoop/Scripts/test_olibssh_rekey.sh
 ```
 
-The rekey suite covers all four key-exchange families, all five ciphers, and
+The rekey suite covers all five key-exchange families, all five ciphers, and
 cancellation, timeout and disconnect at NEWKEYS, with ASan/UBSan on the instrumented
 C transport/reactor/exchange paths. It also checks fragmented packets, write retries,
 and authentication-tag rejection. The interoperability suite checks Ed25519,
@@ -946,7 +971,7 @@ and build volume are retained for subsequent runs.
 Tests cover the public library, internal C flows, host-key rejection, private-key
 and password authentication, concurrent commands, binary stdin, SOCKS
 credentials, TCP/direct Unix/bridge relays, half-close, failed connections, local
-socket resets, and shutdown. The rekey matrix exercises three key exchanges and
+socket resets, and shutdown. The rekey matrix exercises four key exchanges and
 three ciphers, including cancellation, timeout, and disconnect at NEWKEYS.
 AddressSanitizer, UndefinedBehaviorSanitizer, and leak detection are enabled.
 
@@ -981,7 +1006,8 @@ To build the alternative OpenSSL backend, explicitly pass
 
 The native backend supports:
 
-- Curve25519/X25519 and NIST P-256/P-384/P-521 key exchange.
+- ML-KEM-768/X25519 hybrid (where CNG provides ML-KEM), Curve25519/X25519 and NIST
+  P-256/P-384/P-521 key exchange.
 - RSA-SHA2 and ECDSA server signatures and user identities; password authentication.
 - AES-128/256-GCM and AES-128/192/256-CTR, SHA hashes and HMAC through CNG.
 - Unencrypted OpenSSH RSA/ECDSA private keys, from files or memory, and unencrypted
@@ -997,7 +1023,8 @@ primitive with SSH's counter construction; no AES implementation is bundled.
 `olibssh/libssh2/wincng.c` and `wincng.h` derive from libssh2 1.11.1's BSD-licensed
 WinCNG backend, adapted to OuterSSH's interface. Local changes include bounded
 OpenSSH RSA/ECDSA import, ECDSA signature bounds and resource cleanup, and canonical
-shared-secret encoding. `wincng_extra.c` supplies native X25519 and packet AES-GCM.
+shared-secret encoding. `wincng_extra.c` supplies native X25519, ML-KEM-768 and packet
+AES-GCM.
 X25519 is independent of the Ed25519 feature flag. GCM authenticates packet length,
 rejects tampered data, and refuses to reuse a nonce after counter exhaustion.
 

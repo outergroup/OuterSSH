@@ -152,4 +152,109 @@ int olibssh_cng_gcm_crypt(_libssh2_cipher_ctx *ctx, unsigned char *packet,
     }
     return 0;
 }
+typedef NTSTATUS (WINAPI *MLKEMDecapsulate)(BCRYPT_KEY_HANDLE key,
+    PUCHAR ciphertext, ULONG ciphertext_length, PUCHAR secret,
+    ULONG secret_length, ULONG *result_length, ULONG flags);
+
+typedef struct {
+    BCRYPT_ALG_HANDLE algorithm;
+    BCRYPT_KEY_HANDLE key;
+} MLKEMKey;
+
+static MLKEMDecapsulate mlkem_decapsulate_function(void)
+{
+    HMODULE module = GetModuleHandleW(L"bcrypt.dll");
+    if(!module)
+        return NULL;
+    return (MLKEMDecapsulate)(void (*)(void))GetProcAddress(module,
+                                                            "BCryptDecapsulate");
+}
+
+static int mlkem_provider(BCRYPT_ALG_HANDLE *algorithm)
+{
+    *algorithm = NULL;
+    if(!mlkem_decapsulate_function())
+        return -1;
+    return BCryptOpenAlgorithmProvider(algorithm, L"ML-KEM",
+                                       MS_PRIMITIVE_PROVIDER, 0) < 0 ? -1 : 0;
+}
+
+int _libssh2_mlkem768_available(void)
+{
+    BCRYPT_ALG_HANDLE algorithm;
+    if(mlkem_provider(&algorithm))
+        return 0;
+    BCryptCloseAlgorithmProvider(algorithm, 0);
+    return 1;
+}
+
+void _libssh2_mlkem768_free(void *private_key)
+{
+    MLKEMKey *key = private_key;
+    if(!key)
+        return;
+    if(key->key)
+        BCryptDestroyKey(key->key);
+    if(key->algorithm)
+        BCryptCloseAlgorithmProvider(key->algorithm, 0);
+    free(key);
+}
+
+int _libssh2_mlkem768_new(void **private_key,
+                          unsigned char public_key[LIBSSH2_MLKEM768_PUBLIC_LEN])
+{
+    static const WCHAR parameter_set[] = L"768";
+    unsigned char blob[sizeof(ULONG) * 3 + sizeof(parameter_set) +
+                       LIBSSH2_MLKEM768_PUBLIC_LEN];
+    ULONG blob_length = 0;
+    ULONG magic, parameter_set_length, key_length;
+    MLKEMKey *key = calloc(1, sizeof(*key));
+
+    *private_key = NULL;
+    if(!key)
+        return -1;
+    if(mlkem_provider(&key->algorithm) ||
+       BCryptGenerateKeyPair(key->algorithm, &key->key, 0, 0) < 0 ||
+       BCryptSetProperty(key->key, L"ParameterSetName",
+                         (PUCHAR)parameter_set, sizeof(parameter_set), 0) < 0 ||
+       BCryptFinalizeKeyPair(key->key, 0) < 0 ||
+       BCryptExportKey(key->key, NULL, L"MLKEMPUBLICBLOB", blob,
+                       sizeof(blob), &blob_length, 0) < 0 ||
+       blob_length != sizeof(blob)) {
+        _libssh2_mlkem768_free(key);
+        return -1;
+    }
+
+    memcpy(&magic, blob, sizeof(ULONG));
+    memcpy(&parameter_set_length, blob + sizeof(ULONG), sizeof(ULONG));
+    memcpy(&key_length, blob + sizeof(ULONG) * 2, sizeof(ULONG));
+    if(magic != 0x504B4C4D || parameter_set_length != sizeof(parameter_set) ||
+       key_length != LIBSSH2_MLKEM768_PUBLIC_LEN) {
+        _libssh2_mlkem768_free(key);
+        return -1;
+    }
+
+    memcpy(public_key, blob + sizeof(ULONG) * 3 + sizeof(parameter_set),
+           LIBSSH2_MLKEM768_PUBLIC_LEN);
+    *private_key = key;
+    return 0;
+}
+
+int _libssh2_mlkem768_decapsulate(void *private_key,
+    const unsigned char ciphertext[LIBSSH2_MLKEM768_CIPHERTEXT_LEN],
+    unsigned char shared_secret[LIBSSH2_MLKEM768_SHARED_LEN])
+{
+    MLKEMKey *key = private_key;
+    MLKEMDecapsulate decapsulate = mlkem_decapsulate_function();
+    ULONG length = 0;
+
+    if(!decapsulate ||
+       decapsulate(key->key, (PUCHAR)ciphertext,
+                   LIBSSH2_MLKEM768_CIPHERTEXT_LEN, shared_secret,
+                   LIBSSH2_MLKEM768_SHARED_LEN, &length, 0) < 0 ||
+       length != LIBSSH2_MLKEM768_SHARED_LEN)
+        return -1;
+    return 0;
+}
+
 #endif

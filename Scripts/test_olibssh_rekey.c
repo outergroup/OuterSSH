@@ -867,8 +867,8 @@ static void test_exchange_write_failure(void)
 
 static void test_method_cancellation(void)
 {
-    for(size_t i = 0; libssh2_kex_methods[i]; i++) {
-        const LIBSSH2_KEX_METHOD *method = libssh2_kex_methods[i];
+    for(size_t i = 0; kex_methods()[i]; i++) {
+        const LIBSSH2_KEX_METHOD *method = kex_methods()[i];
         if(!method->exchange_keys)
             continue;
         for(int receive_reply = 0; receive_reply < 2; receive_reply++) {

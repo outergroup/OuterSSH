@@ -14,6 +14,10 @@ extern int olibssh_apple_ec_shared(int kind, const void *private_bytes, size_t p
 extern void *olibssh_apple_packet_key_create(const void *bytes, size_t count);
 extern void olibssh_apple_packet_key_free(void *key);
 extern int olibssh_apple_gcm(void *key, const void *iv, void *packet, size_t length, int encrypt);
+extern int olibssh_apple_mlkem768_available(void);
+extern void *olibssh_apple_mlkem768_generate(void *public_bytes);
+extern int olibssh_apple_mlkem768_decapsulate(void *key, const void *ciphertext, void *output);
+extern void olibssh_apple_mlkem768_free(void *key);
 
 int _libssh2_hmac_ctx_init(libssh2_hmac_ctx *ctx) { memset(ctx, 0, sizeof(*ctx)); return 1; }
 int _libssh2_hmac_sha1_init(libssh2_hmac_ctx *ctx, void *key, size_t len) { CCHmacInit(&ctx->context, kCCHmacAlgSHA1, key, len); return 1; }
@@ -338,5 +342,15 @@ int _libssh2_sk_pub_keyfilememory(LIBSSH2_SESSION *session,
     (void)passphrase;
     return _libssh2_error(session, LIBSSH2_ERROR_METHOD_NOT_SUPPORTED, "Apple crypto does not support security-key file import; use an SSH agent");
 }
+
+int _libssh2_mlkem768_available(void) { return olibssh_apple_mlkem768_available(); }
+int _libssh2_mlkem768_new(void **private_key, unsigned char public_key[LIBSSH2_MLKEM768_PUBLIC_LEN]) {
+    *private_key = olibssh_apple_mlkem768_generate(public_key);
+    return *private_key ? 0 : -1;
+}
+int _libssh2_mlkem768_decapsulate(void *private_key, const unsigned char ciphertext[LIBSSH2_MLKEM768_CIPHERTEXT_LEN], unsigned char shared_secret[LIBSSH2_MLKEM768_SHARED_LEN]) {
+    return olibssh_apple_mlkem768_decapsulate(private_key, ciphertext, shared_secret);
+}
+void _libssh2_mlkem768_free(void *private_key) { if(private_key) olibssh_apple_mlkem768_free(private_key); }
 
 #endif

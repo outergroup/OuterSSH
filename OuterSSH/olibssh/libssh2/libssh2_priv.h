@@ -331,6 +331,9 @@ typedef struct key_exchange_state_low_t
                                              bytes */
     unsigned char *curve25519_private_key; /* curve25519 private key, 32
                                               bytes */
+    void *mlkem768_private_key;     /* backend ML-KEM-768 decapsulation key */
+    unsigned char *hybrid_request;  /* SSH_MSG_KEX_HYBRID_INIT packet */
+    size_t hybrid_request_len;
 } key_exchange_state_low_t;
 
 typedef struct _libssh2_endpoint_data

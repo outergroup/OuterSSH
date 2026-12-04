@@ -24,6 +24,7 @@
 
 #define LIBSSH2_CURVE25519 1
 #define LIBSSH2_CURVE25519_PRIVATE_LEN 32
+#define LIBSSH2_MLKEM768 1
 #include "crypto_config.h"
 #define EC_MAX_POINT_LEN 133
 #define _libssh2_random ol_android_random

@@ -57,6 +57,12 @@
 #ifndef LIBSSH2_CURVE25519_PRIVATE_LEN
 #define LIBSSH2_CURVE25519_PRIVATE_LEN 32
 #endif
+#ifndef LIBSSH2_MLKEM768
+#define LIBSSH2_MLKEM768 0
+#endif
+#define LIBSSH2_MLKEM768_PUBLIC_LEN 1184
+#define LIBSSH2_MLKEM768_CIPHERTEXT_LEN 1088
+#define LIBSSH2_MLKEM768_SHARED_LEN 32
 
 /* return: success = 1, error = 0 */
 int _libssh2_hmac_ctx_init(libssh2_hmac_ctx *ctx);
@@ -245,6 +251,26 @@ int
 _libssh2_curve25519_gen_k(_libssh2_bn **k,
                           uint8_t private_key[LIBSSH2_ED25519_KEY_LEN],
                           uint8_t server_public_key[LIBSSH2_ED25519_KEY_LEN]);
+
+#endif
+
+#if LIBSSH2_MLKEM768
+
+/* Whether this process's platform cryptography provides ML-KEM-768.
+   return: available = 1, unavailable = 0 */
+int _libssh2_mlkem768_available(void);
+
+/* Generates a key pair, writing the encapsulation key to public_key.
+   return: success = 0, error = -1 */
+int _libssh2_mlkem768_new(void **private_key,
+                          unsigned char public_key[LIBSSH2_MLKEM768_PUBLIC_LEN]);
+
+/* return: success = 0, error = -1 */
+int _libssh2_mlkem768_decapsulate(void *private_key,
+    const unsigned char ciphertext[LIBSSH2_MLKEM768_CIPHERTEXT_LEN],
+    unsigned char shared_secret[LIBSSH2_MLKEM768_SHARED_LEN]);
+
+void _libssh2_mlkem768_free(void *private_key);
 
 #endif
 
