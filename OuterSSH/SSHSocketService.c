@@ -499,6 +499,9 @@ static void watch_registered(void *context, OuterSSHError error)
         /* Established watches survive channel loss, but not a rejected subscription. */
         if (reply != NULL || watch->cancelled || watch->service->pool->shutdown_requested ||
             watch->service->ready) {
+            OuterSSHSessionPool *pool = watch->service->pool;
+            if (reply == NULL && !watch->cancelled && !pool->shutdown_requested && watch->reported_available)
+                outersshpriv_session_pool_post_socket_availability(pool, watch->path, watch->path_length, false);
             SocketWatch **link = &watch->service->watches;
             while (*link != watch) link = &(*link)->next;
             *link = watch->next;
