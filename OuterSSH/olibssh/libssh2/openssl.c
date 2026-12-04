@@ -250,6 +250,8 @@ _libssh2_swap_bytes(unsigned char *buf, unsigned long len)
 #if !defined(WORDS_BIGENDIAN) || !WORDS_BIGENDIAN
     unsigned long i, j;
     unsigned char temp;
+    if(len < 2)
+        return;
     for(i = 0, j = len - 1; i < j; i++, j--) {
         temp = buf[i];
         buf[i] = buf[j];
@@ -258,6 +260,10 @@ _libssh2_swap_bytes(unsigned char *buf, unsigned long len)
 #endif
 }
 #endif
+
+#define OSSL_IS_LITERAL(have, have_len, want)      \
+    ((have) && (have_len) == (sizeof(want) - 1) && \
+     !memcmp(have, want, sizeof(want) - 1))
 
 int
 _libssh2_openssl_random(void *buf, size_t len)
@@ -344,7 +350,7 @@ _libssh2_rsa_new(libssh2_rsa_ctx ** rsa,
     *rsa = NULL;
     ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
 
-    if(EVP_PKEY_fromdata_init(ctx) > 0) {
+    if(ctx && EVP_PKEY_fromdata_init(ctx) > 0) {
         ret = EVP_PKEY_fromdata(ctx, rsa, EVP_PKEY_KEYPAIR, params);
     }
     if(nbuf)
@@ -761,20 +767,20 @@ _libssh2_ecdsa_get_curve_type(libssh2_ecdsa_ctx *ec_ctx)
  *
  */
 
-int
-_libssh2_ecdsa_curve_type_from_name(const char *name,
-                                    libssh2_curve_type *out_type)
+static int
+ossl_ecdsa_curve_type_from_buf(const unsigned char *name, size_t name_len,
+                               libssh2_curve_type *out_type)
 {
     libssh2_curve_type type;
 
-    if(!name || strlen(name) != 19)
+    if(!name || name_len != 19)
         return -1;
 
-    if(strcmp(name, "ecdsa-sha2-nistp256") == 0)
+    if(OSSL_IS_LITERAL(name, name_len, "ecdsa-sha2-nistp256"))
         type = LIBSSH2_EC_CURVE_NISTP256;
-    else if(strcmp(name, "ecdsa-sha2-nistp384") == 0)
+    else if(OSSL_IS_LITERAL(name, name_len, "ecdsa-sha2-nistp384"))
         type = LIBSSH2_EC_CURVE_NISTP384;
-    else if(strcmp(name, "ecdsa-sha2-nistp521") == 0)
+    else if(OSSL_IS_LITERAL(name, name_len, "ecdsa-sha2-nistp521"))
         type = LIBSSH2_EC_CURVE_NISTP521;
     else {
         return -1;
@@ -785,6 +791,17 @@ _libssh2_ecdsa_curve_type_from_name(const char *name,
     }
 
     return 0;
+}
+
+int
+_libssh2_ecdsa_curve_type_from_name(const char *name,
+                                    libssh2_curve_type *out_type)
+{
+    if(!name)
+        return -1;
+
+    return ossl_ecdsa_curve_type_from_buf((const unsigned char *)name,
+                                          strlen(name), out_type);
 }
 
 /* _libssh2_ecdsa_curve_name_with_octal_new
@@ -1046,8 +1063,7 @@ olibssh_cipher_crypt(_libssh2_cipher_ctx * ctx,
     const int aadlen = (is_aesgcm && IS_FIRST(firstlast)) ? 4 : 0;
     /* size of AT, if present */
     const int authenticationtag = IS_LAST(firstlast) ? authlen : 0;
-    /* length to encrypt */
-    const int cryptlen = (unsigned int)blocksize - aadlen - authenticationtag;
+    unsigned int cryptlen; /* length to encrypt */
     /* OLIBSSH BEGIN: AES-GCM processes the available span in place. */
     unsigned char *output = is_aesgcm ? block + aadlen : buf + aadlen;
     /* OLIBSSH END */
@@ -1055,9 +1071,12 @@ olibssh_cipher_crypt(_libssh2_cipher_ctx * ctx,
     (void)algo;
 
     /* OLIBSSH BEGIN: only the block-at-a-time path uses the scratch buffer. */
-    assert(is_aesgcm || blocksize <= sizeof(buf));
+    if((!is_aesgcm && blocksize > sizeof(buf)) ||
+       blocksize < (size_t)(aadlen + authenticationtag))
+        return 1;
     /* OLIBSSH END */
-    assert(cryptlen >= 0);
+
+    cryptlen = (unsigned int)blocksize - aadlen - authenticationtag;
 
 #if LIBSSH2_AES_GCM
     /* First block */
@@ -1615,6 +1634,7 @@ _libssh2_rsa_new_openssh_private(libssh2_rsa_ctx ** rsa,
     FILE *fp;
     int rc;
     unsigned char *buf = NULL;
+    size_t buf_len = 0;
     struct string_buf *decrypted = NULL;
 
     if(!session) {
@@ -1639,15 +1659,16 @@ _libssh2_rsa_new_openssh_private(libssh2_rsa_ctx ** rsa,
     }
 
     /* We have a new key file, now try and parse it using supported types  */
-    rc = _libssh2_get_string(decrypted, &buf, NULL);
+    rc = _libssh2_get_string(decrypted, &buf, &buf_len);
 
     if(rc || !buf) {
         _libssh2_error(session, LIBSSH2_ERROR_PROTO,
                        "Public key type in decrypted key data not found");
+        _libssh2_string_buf_free(session, decrypted);
         return -1;
     }
 
-    if(strcmp("ssh-rsa", (const char *)buf) == 0) {
+    if(OSSL_IS_LITERAL(buf, buf_len, "ssh-rsa")) {
         rc = gen_publickey_from_rsa_openssh_priv_data(session, decrypted,
                                                       NULL, NULL,
                                                       NULL, NULL, rsa);
@@ -2451,7 +2472,7 @@ gen_publickey_from_sk_ed25519_openssh_priv_data(LIBSSH2_SESSION *session,
         if(*handle_len > 0) {
             *key_handle = LIBSSH2_ALLOC(session, *handle_len);
 
-            if(key_handle) {
+            if(*key_handle) {
                 memcpy((void *)LIBSSH2_UNCONST(*key_handle),
                        handle, *handle_len);
             }
@@ -2494,6 +2515,12 @@ gen_publickey_from_sk_ed25519_openssh_priv_data(LIBSSH2_SESSION *session,
 
         if(application && app_len > 0) {
             *application = LIBSSH2_ALLOC(session, app_len + 1);
+            if(!*application) {
+                _libssh2_error(session, LIBSSH2_ERROR_ALLOC,
+                               "Unable to allocate memory for ED25519 "
+                               "application");
+                goto clean_exit;
+            }
             _libssh2_explicit_zero((void *)LIBSSH2_UNCONST(*application),
                                    app_len + 1);
             memcpy((void *)LIBSSH2_UNCONST(*application), app, app_len);
@@ -2537,12 +2564,12 @@ clean_exit:
         LIBSSH2_FREE(session, key);
 
     if(application && *application) {
-        LIBSSH2_FREE(session, (void *)application);
+        LIBSSH2_FREE(session, (void *)LIBSSH2_UNCONST(*application));
         *application = NULL;
     }
 
     if(key_handle && *key_handle) {
-        LIBSSH2_FREE(session, (void *)key_handle);
+        LIBSSH2_FREE(session, (void *)LIBSSH2_UNCONST(*key_handle));
         *key_handle = NULL;
     }
 
@@ -2557,6 +2584,7 @@ _libssh2_ed25519_new_private(libssh2_ed25519_ctx ** ed_ctx,
     int rc;
     FILE *fp;
     unsigned char *buf;
+    size_t buf_len = 0;
     struct string_buf *decrypted = NULL;
     libssh2_ed25519_ctx *ctx = NULL;
 
@@ -2582,15 +2610,16 @@ _libssh2_ed25519_new_private(libssh2_ed25519_ctx ** ed_ctx,
     }
 
     /* We have a new key file, now try and parse it using supported types  */
-    rc = _libssh2_get_string(decrypted, &buf, NULL);
+    rc = _libssh2_get_string(decrypted, &buf, &buf_len);
 
     if(rc || !buf) {
         _libssh2_error(session, LIBSSH2_ERROR_PROTO,
                        "Public key type in decrypted key data not found");
+        _libssh2_string_buf_free(session, decrypted);
         return -1;
     }
 
-    if(strcmp("ssh-ed25519", (const char *)buf) == 0) {
+    if(OSSL_IS_LITERAL(buf, buf_len, "ssh-ed25519")) {
         rc = gen_publickey_from_ed25519_openssh_priv_data(session, decrypted,
                                                           NULL, NULL,
                                                           NULL, NULL,
@@ -2626,6 +2655,7 @@ _libssh2_ed25519_new_private_sk(libssh2_ed25519_ctx **ed_ctx,
     int rc;
     FILE *fp;
     unsigned char *buf;
+    size_t buf_len = 0;
     struct string_buf *decrypted = NULL;
     libssh2_ed25519_ctx *ctx = NULL;
 
@@ -2651,15 +2681,16 @@ _libssh2_ed25519_new_private_sk(libssh2_ed25519_ctx **ed_ctx,
     }
 
     /* We have a new key file, now try and parse it using supported types  */
-    rc = _libssh2_get_string(decrypted, &buf, NULL);
+    rc = _libssh2_get_string(decrypted, &buf, &buf_len);
 
     if(rc || !buf) {
         _libssh2_error(session, LIBSSH2_ERROR_PROTO,
                        "Public key type in decrypted key data not found");
+        _libssh2_string_buf_free(session, decrypted);
         return -1;
     }
 
-    if(strcmp("sk-ssh-ed25519@openssh.com", (const char *)buf) == 0) {
+    if(OSSL_IS_LITERAL(buf, buf_len, "sk-ssh-ed25519@openssh.com")) {
         rc = gen_publickey_from_sk_ed25519_openssh_priv_data(session,
                                                              decrypted,
                                                              NULL, NULL,
@@ -2852,7 +2883,7 @@ _libssh2_rsa_sha2_sign(LIBSSH2_SESSION * session,
     }
 #endif
 
-    if(!ret) {
+    if(ret != 1) {
         LIBSSH2_FREE(session, sig);
         return -1;
     }
@@ -3111,9 +3142,9 @@ _libssh2_sha1(const unsigned char *message, size_t len,
     if(!ctx)
         return 1; /* error */
 
-    if(EVP_DigestInit(ctx, EVP_get_digestbyname("sha1"))) {
-        EVP_DigestUpdate(ctx, message, len);
-        EVP_DigestFinal(ctx, out, NULL);
+    if(EVP_DigestInit(ctx, EVP_get_digestbyname("sha1")) &&
+       EVP_DigestUpdate(ctx, message, len) &&
+       EVP_DigestFinal(ctx, out, NULL)) {
         EVP_MD_CTX_free(ctx);
         return 0; /* success */
     }
@@ -3187,9 +3218,9 @@ _libssh2_sha256(const unsigned char *message, size_t len,
     if(!ctx)
         return 1; /* error */
 
-    if(EVP_DigestInit(ctx, EVP_get_digestbyname("sha256"))) {
-        EVP_DigestUpdate(ctx, message, len);
-        EVP_DigestFinal(ctx, out, NULL);
+    if(EVP_DigestInit(ctx, EVP_get_digestbyname("sha256")) &&
+       EVP_DigestUpdate(ctx, message, len) &&
+       EVP_DigestFinal(ctx, out, NULL)) {
         EVP_MD_CTX_free(ctx);
         return 0; /* success */
     }
@@ -3263,9 +3294,9 @@ _libssh2_sha384(const unsigned char *message, size_t len,
     if(!ctx)
         return 1; /* error */
 
-    if(EVP_DigestInit(ctx, EVP_get_digestbyname("sha384"))) {
-        EVP_DigestUpdate(ctx, message, len);
-        EVP_DigestFinal(ctx, out, NULL);
+    if(EVP_DigestInit(ctx, EVP_get_digestbyname("sha384")) &&
+       EVP_DigestUpdate(ctx, message, len) &&
+       EVP_DigestFinal(ctx, out, NULL)) {
         EVP_MD_CTX_free(ctx);
         return 0; /* success */
     }
@@ -3339,9 +3370,9 @@ _libssh2_sha512(const unsigned char *message, size_t len,
     if(!ctx)
         return 1; /* error */
 
-    if(EVP_DigestInit(ctx, EVP_get_digestbyname("sha512"))) {
-        EVP_DigestUpdate(ctx, message, len);
-        EVP_DigestFinal(ctx, out, NULL);
+    if(EVP_DigestInit(ctx, EVP_get_digestbyname("sha512")) &&
+       EVP_DigestUpdate(ctx, message, len) &&
+       EVP_DigestFinal(ctx, out, NULL)) {
         EVP_MD_CTX_free(ctx);
         return 0; /* success */
     }
@@ -3508,8 +3539,17 @@ gen_publickey_from_ec_evp(LIBSSH2_SESSION *session,
 #ifdef USE_OPENSSL_3
     octal_len = EC_MAX_POINT_LEN;
     octal_value = LIBSSH2_ALLOC(session, octal_len);
-    EVP_PKEY_get_octet_string_param(pk, OSSL_PKEY_PARAM_PUB_KEY,
-                                    octal_value, octal_len, &octal_len);
+    if(!octal_value) {
+        rc = -1;
+        goto clean_exit;
+    }
+
+    if(EVP_PKEY_get_octet_string_param(pk, OSSL_PKEY_PARAM_PUB_KEY,
+                                       octal_value,
+                                       octal_len, &octal_len) <= 0) {
+        rc = -1;
+        goto clean_exit;
+    }
 #else
     /* get length */
     octal_len = EC_POINT_point2oct(group, public_key,
@@ -3755,7 +3795,7 @@ gen_publickey_from_sk_ecdsa_openssh_priv_data(LIBSSH2_SESSION *session,
 {
     int rc = 0;
     size_t curvelen, pointlen, key_len, app_len;
-    unsigned char *curve, *point_buf, *p, *key, *app;
+    unsigned char *curve, *point_buf, *p, *key = NULL, *app;
     libssh2_ecdsa_ctx *ec_key = NULL;
 
     _libssh2_debug((session,
@@ -3849,6 +3889,13 @@ gen_publickey_from_sk_ecdsa_openssh_priv_data(LIBSSH2_SESSION *session,
 
         if(application && app_len > 0) {
             *application = LIBSSH2_ALLOC(session, app_len + 1);
+            if(!*application) {
+                _libssh2_error(session, LIBSSH2_ERROR_ALLOC,
+                               "Unable to allocate memory for ECDSA "
+                               "application");
+                rc = -1;
+                goto fail;
+            }
             _libssh2_explicit_zero((void *)LIBSSH2_UNCONST(*application),
                                    app_len + 1);
             memcpy((void *)LIBSSH2_UNCONST(*application), app, app_len);
@@ -3870,13 +3917,16 @@ fail:
     if(ec_key)
         _libssh2_ecdsa_free(ec_key);
 
+    if(key)
+        LIBSSH2_FREE(session, key);
+
     if(application && *application) {
-        LIBSSH2_FREE(session, (void *)application);
+        LIBSSH2_FREE(session, (void *)LIBSSH2_UNCONST(*application));
         *application = NULL;
     }
 
     if(key_handle && *key_handle) {
-        LIBSSH2_FREE(session, (void *)key_handle);
+        LIBSSH2_FREE(session, (void *)LIBSSH2_UNCONST(*key_handle));
         *key_handle = NULL;
     }
 
@@ -3893,6 +3943,7 @@ _libssh2_ecdsa_new_openssh_private(libssh2_ecdsa_ctx ** ec_ctx,
     FILE *fp;
     int rc;
     unsigned char *buf = NULL;
+    size_t buf_len = 0;
     libssh2_curve_type type;
     struct string_buf *decrypted = NULL;
 
@@ -3918,15 +3969,16 @@ _libssh2_ecdsa_new_openssh_private(libssh2_ecdsa_ctx ** ec_ctx,
     }
 
     /* We have a new key file, now try and parse it using supported types  */
-    rc = _libssh2_get_string(decrypted, &buf, NULL);
+    rc = _libssh2_get_string(decrypted, &buf, &buf_len);
 
     if(rc || !buf) {
         _libssh2_error(session, LIBSSH2_ERROR_PROTO,
                        "Public key type in decrypted key data not found");
+        _libssh2_string_buf_free(session, decrypted);
         return -1;
     }
 
-    rc = _libssh2_ecdsa_curve_type_from_name((const char *)buf, &type);
+    rc = ossl_ecdsa_curve_type_from_buf(buf, buf_len, &type);
 
     if(rc == 0) {
         rc = gen_publickey_from_ecdsa_openssh_priv_data(session, type,
@@ -3957,6 +4009,7 @@ _libssh2_ecdsa_new_openssh_private_sk(libssh2_ecdsa_ctx ** ec_ctx,
     FILE *fp;
     int rc;
     unsigned char *buf = NULL;
+    size_t buf_len = 0;
     struct string_buf *decrypted = NULL;
 
     if(!session) {
@@ -3981,15 +4034,16 @@ _libssh2_ecdsa_new_openssh_private_sk(libssh2_ecdsa_ctx ** ec_ctx,
     }
 
     /* We have a new key file, now try and parse it using supported types  */
-    rc = _libssh2_get_string(decrypted, &buf, NULL);
+    rc = _libssh2_get_string(decrypted, &buf, &buf_len);
 
     if(rc || !buf) {
         _libssh2_error(session, LIBSSH2_ERROR_PROTO,
                        "Public key type in decrypted key data not found");
+        _libssh2_string_buf_free(session, decrypted);
         return -1;
     }
 
-    if(strcmp("sk-ecdsa-sha2-nistp256@openssh.com", (const char *)buf) == 0) {
+    if(OSSL_IS_LITERAL(buf, buf_len, "sk-ecdsa-sha2-nistp256@openssh.com")) {
         rc = gen_publickey_from_sk_ecdsa_openssh_priv_data(session,
                                                            decrypted,
                                                            NULL, NULL,
@@ -4118,6 +4172,11 @@ _libssh2_ecdsa_create_key(LIBSSH2_SESSION *session,
                                           NULL, 0, &octal_len);
 
     if(ret <= 0) {
+        goto clean_exit;
+    }
+
+    if(octal_len > EC_MAX_POINT_LEN) {
+        ret = -1;
         goto clean_exit;
     }
 
@@ -4560,6 +4619,7 @@ _libssh2_pub_priv_openssh_keyfile(LIBSSH2_SESSION *session,
 {
     FILE *fp;
     unsigned char *buf = NULL;
+    size_t buf_len = 0;
     struct string_buf *decrypted = NULL;
     int rc = 0;
 
@@ -4588,11 +4648,12 @@ _libssh2_pub_priv_openssh_keyfile(LIBSSH2_SESSION *session,
     }
 
     /* We have a new key file, now try and parse it using supported types  */
-    rc = _libssh2_get_string(decrypted, &buf, NULL);
+    rc = _libssh2_get_string(decrypted, &buf, &buf_len);
 
     if(rc || !buf) {
         _libssh2_error(session, LIBSSH2_ERROR_PROTO,
                        "Public key type in decrypted key data not found");
+        _libssh2_string_buf_free(session, decrypted);
         return -1;
     }
 
@@ -4605,7 +4666,7 @@ _libssh2_pub_priv_openssh_keyfile(LIBSSH2_SESSION *session,
     (void)pubkeydata_len;
 
 #if LIBSSH2_ED25519
-    if(strcmp("ssh-ed25519", (const char *)buf) == 0) {
+    if(OSSL_IS_LITERAL(buf, buf_len, "ssh-ed25519")) {
         rc = gen_publickey_from_ed25519_openssh_priv_data(session, decrypted,
                                                           method, method_len,
                                                           pubkeydata,
@@ -4614,7 +4675,7 @@ _libssh2_pub_priv_openssh_keyfile(LIBSSH2_SESSION *session,
     }
 #endif
 #if LIBSSH2_RSA
-    if(strcmp("ssh-rsa", (const char *)buf) == 0) {
+    if(OSSL_IS_LITERAL(buf, buf_len, "ssh-rsa")) {
         rc = gen_publickey_from_rsa_openssh_priv_data(session, decrypted,
                                                       method, method_len,
                                                       pubkeydata,
@@ -4623,7 +4684,7 @@ _libssh2_pub_priv_openssh_keyfile(LIBSSH2_SESSION *session,
     }
 #endif
 #if LIBSSH2_DSA
-    if(strcmp("ssh-dss", (const char *)buf) == 0) {
+    if(OSSL_IS_LITERAL(buf, buf_len, "ssh-dss")) {
         rc = gen_publickey_from_dsa_openssh_priv_data(session, decrypted,
                                                       method, method_len,
                                                       pubkeydata,
@@ -4635,8 +4696,7 @@ _libssh2_pub_priv_openssh_keyfile(LIBSSH2_SESSION *session,
     {
         libssh2_curve_type type;
 
-        if(_libssh2_ecdsa_curve_type_from_name((const char *)buf,
-                                               &type) == 0) {
+        if(ossl_ecdsa_curve_type_from_buf(buf, buf_len, &type) == 0) {
             rc = gen_publickey_from_ecdsa_openssh_priv_data(session, type,
                                                             decrypted,
                                                             method, method_len,
@@ -4769,6 +4829,7 @@ _libssh2_pub_priv_openssh_keyfilememory(LIBSSH2_SESSION *session,
 {
     int rc;
     unsigned char *buf = NULL;
+    size_t buf_len = 0;
     struct string_buf *decrypted = NULL;
 
     if(key_ctx)
@@ -4778,7 +4839,7 @@ _libssh2_pub_priv_openssh_keyfilememory(LIBSSH2_SESSION *session,
         return _libssh2_error(session, LIBSSH2_ERROR_PROTO,
                               "Session is required");
 
-    if(key_type && (strlen(key_type) > 11 || strlen(key_type) < 7))
+    if(key_type && strlen(key_type) < 7)
         return _libssh2_error(session, LIBSSH2_ERROR_PROTO,
                               "type is invalid");
 
@@ -4792,12 +4853,14 @@ _libssh2_pub_priv_openssh_keyfilememory(LIBSSH2_SESSION *session,
         return rc;
 
     /* We have a new key file, now try and parse it using supported types  */
-    rc = _libssh2_get_string(decrypted, &buf, NULL);
+    rc = _libssh2_get_string(decrypted, &buf, &buf_len);
 
-    if(rc || !buf)
+    if(rc || !buf) {
+        _libssh2_string_buf_free(session, decrypted);
         return _libssh2_error(session, LIBSSH2_ERROR_PROTO,
                               "Public key type in decrypted "
                               "key data not found");
+    }
 
     rc = LIBSSH2_ERROR_FILE;
 
@@ -4808,7 +4871,7 @@ _libssh2_pub_priv_openssh_keyfilememory(LIBSSH2_SESSION *session,
     (void)pubkeydata_len;
 
 #if LIBSSH2_ED25519
-    if(strcmp("ssh-ed25519", (const char *)buf) == 0) {
+    if(OSSL_IS_LITERAL(buf, buf_len, "ssh-ed25519")) {
         if(!key_type || strcmp("ssh-ed25519", key_type) == 0) {
             rc = gen_publickey_from_ed25519_openssh_priv_data(session,
                                                               decrypted,
@@ -4820,7 +4883,7 @@ _libssh2_pub_priv_openssh_keyfilememory(LIBSSH2_SESSION *session,
         }
     }
 
-    if(strcmp("sk-ssh-ed25519@openssh.com", (const char *)buf) == 0) {
+    if(OSSL_IS_LITERAL(buf, buf_len, "sk-ssh-ed25519@openssh.com")) {
         if(!key_type ||
            strcmp("sk-ssh-ed25519@openssh.com", key_type) == 0) {
             rc = gen_publickey_from_sk_ed25519_openssh_priv_data(session,
@@ -4836,7 +4899,7 @@ _libssh2_pub_priv_openssh_keyfilememory(LIBSSH2_SESSION *session,
     }
 #endif
 #if LIBSSH2_RSA
-    if(strcmp("ssh-rsa", (const char *)buf) == 0) {
+    if(OSSL_IS_LITERAL(buf, buf_len, "ssh-rsa")) {
         if(!key_type || strcmp("ssh-rsa", key_type) == 0) {
             rc = gen_publickey_from_rsa_openssh_priv_data(session, decrypted,
                                                           method, method_len,
@@ -4847,7 +4910,7 @@ _libssh2_pub_priv_openssh_keyfilememory(LIBSSH2_SESSION *session,
     }
 #endif
 #if LIBSSH2_DSA
-    if(strcmp("ssh-dss", (const char *)buf) == 0) {
+    if(OSSL_IS_LITERAL(buf, buf_len, "ssh-dss")) {
         if(!key_type || strcmp("ssh-dss", key_type) == 0) {
             rc = gen_publickey_from_dsa_openssh_priv_data(session, decrypted,
                                                           method, method_len,
@@ -4861,7 +4924,7 @@ _libssh2_pub_priv_openssh_keyfilememory(LIBSSH2_SESSION *session,
 {
     libssh2_curve_type type;
 
-    if(strcmp("sk-ecdsa-sha2-nistp256@openssh.com", (const char *)buf) == 0) {
+    if(OSSL_IS_LITERAL(buf, buf_len, "sk-ecdsa-sha2-nistp256@openssh.com")) {
         rc = gen_publickey_from_sk_ecdsa_openssh_priv_data(session, decrypted,
                                                            method, method_len,
                                                            pubkeydata,
@@ -4870,8 +4933,7 @@ _libssh2_pub_priv_openssh_keyfilememory(LIBSSH2_SESSION *session,
                                                            NULL, NULL,
                                                  (libssh2_ecdsa_ctx**)key_ctx);
     }
-    else if(_libssh2_ecdsa_curve_type_from_name((const char *)buf, &type)
-        == 0) {
+    else if(ossl_ecdsa_curve_type_from_buf(buf, buf_len, &type) == 0) {
         if(!key_type || strcmp("ssh-ecdsa", key_type) == 0) {
             rc = gen_publickey_from_ecdsa_openssh_priv_data(session, type,
                                                             decrypted,
@@ -4914,6 +4976,7 @@ _libssh2_sk_pub_openssh_keyfilememory(LIBSSH2_SESSION *session,
 {
     int rc;
     unsigned char *buf = NULL;
+    size_t buf_len = 0;
     struct string_buf *decrypted = NULL;
 
     if(key_ctx)
@@ -4937,12 +5000,14 @@ _libssh2_sk_pub_openssh_keyfilememory(LIBSSH2_SESSION *session,
         return rc;
 
     /* We have a new key file, now try and parse it using supported types  */
-    rc = _libssh2_get_string(decrypted, &buf, NULL);
+    rc = _libssh2_get_string(decrypted, &buf, &buf_len);
 
-    if(rc || !buf)
+    if(rc || !buf) {
+        _libssh2_string_buf_free(session, decrypted);
         return _libssh2_error(session, LIBSSH2_ERROR_PROTO,
                               "Public key type in decrypted "
                               "key data not found");
+    }
 
     rc = LIBSSH2_ERROR_FILE;
 
@@ -4958,7 +5023,7 @@ _libssh2_sk_pub_openssh_keyfilememory(LIBSSH2_SESSION *session,
     (void)handle_len;
 
 #if LIBSSH2_ED25519
-    if(strcmp("sk-ssh-ed25519@openssh.com", (const char *)buf) == 0) {
+    if(OSSL_IS_LITERAL(buf, buf_len, "sk-ssh-ed25519@openssh.com")) {
         *algorithm = LIBSSH2_HOSTKEY_TYPE_ED25519;
         if(!key_type ||
            strcmp("sk-ssh-ed25519@openssh.com", key_type) == 0) {
@@ -4977,7 +5042,7 @@ _libssh2_sk_pub_openssh_keyfilememory(LIBSSH2_SESSION *session,
     }
 #endif
 #if LIBSSH2_ECDSA
-    if(strcmp("sk-ecdsa-sha2-nistp256@openssh.com", (const char *)buf) == 0) {
+    if(OSSL_IS_LITERAL(buf, buf_len, "sk-ecdsa-sha2-nistp256@openssh.com")) {
         *algorithm = LIBSSH2_HOSTKEY_TYPE_ECDSA_256;
         rc = gen_publickey_from_sk_ecdsa_openssh_priv_data(session, decrypted,
                                                            method, method_len,
@@ -5186,9 +5251,46 @@ _libssh2_dh_key_pair(_libssh2_dh_ctx *dhctx, _libssh2_bn *public,
                      _libssh2_bn *g, _libssh2_bn *p, int group_order,
                      _libssh2_bn_ctx *bnctx)
 {
+    if(group_order <= 0)
+        return -1;
+
     /* Generate x and e */
-    BN_rand(*dhctx, group_order * 8 - 1, 0, -1);
-    BN_mod_exp(public, g, *dhctx, p, bnctx);
+    if(!BN_rand(*dhctx, group_order * 8 - 1, 0, -1))
+        return -1;
+    if(!BN_mod_exp(public, g, *dhctx, p, bnctx))
+        return -1;
+    return 0;
+}
+
+static int
+ossl_dh_validate(const _libssh2_bn *f, const _libssh2_bn *p)
+{
+    BIGNUM *tmp;
+    int n, i, bits_set;
+
+    if(BN_cmp(f, BN_value_one()) != 1)
+        return -1;  /* f <= 1 */
+
+    tmp = BN_new();
+    if(!tmp)
+        return -4;
+    if(!BN_sub(tmp, p, BN_value_one())) {
+        BN_clear_free(tmp);
+        return -4;
+    }
+    if(BN_cmp(f, tmp) != -1) {
+        BN_clear_free(tmp);
+        return -2;  /* f >= p - 1 */
+    }
+    BN_clear_free(tmp);
+
+    for(i = 0, n = BN_num_bits(f), bits_set = 0; i < n; ++i)
+        if(BN_is_bit_set(f, i))
+            ++bits_set;
+
+    if(bits_set < 4)
+        return -3;
+
     return 0;
 }
 
@@ -5197,8 +5299,12 @@ _libssh2_dh_secret(_libssh2_dh_ctx *dhctx, _libssh2_bn *secret,
                    _libssh2_bn *f, _libssh2_bn *p,
                    _libssh2_bn_ctx *bnctx)
 {
+    if(ossl_dh_validate(f, p))
+        return -1;
+
     /* Compute the shared secret */
-    BN_mod_exp(secret, f, *dhctx, p, bnctx);
+    if(!BN_mod_exp(secret, f, *dhctx, p, bnctx))
+        return -1;
     return 0;
 }
 

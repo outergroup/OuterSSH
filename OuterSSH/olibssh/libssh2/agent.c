@@ -62,6 +62,9 @@
 #define HAVE_WIN32_AGENTS
 #endif
 
+#define AGENT_MAX_MSGLEN (256 * 1024)
+#define PAGEANT_MAX_MSGLEN 8192
+
 
 #if 0
 /* Requests from client to agent for protocol 1 key operations */
@@ -337,10 +340,13 @@ cleanup:
     int rc;                                                            \
                                                                        \
     while(*total < length) {                                           \
-        if(!agent->pending_io)                                         \
+        if(!agent->pending_io) {                                       \
             ret = func(agent->pipe, (char *)buffer + *total,           \
                        (DWORD)(length - *total), &bytes_transferred,   \
                        &agent->overlapped);                            \
+            if(ret && !bytes_transferred)                              \
+                return LIBSSH2_ERROR_SOCKET_DISCONNECT;                \
+        }                                                              \
         else                                                           \
             ret = GetOverlappedResult(agent->pipe, &agent->overlapped, \
                                       &bytes_transferred, FALSE);      \
@@ -422,6 +428,10 @@ agent_transact_openssh(LIBSSH2_AGENT *agent, agent_transaction_ctx_t transctx)
                                   "agent recv failed");
 
         transctx->response_len = _libssh2_ntohu32(buf);
+        if(transctx->response_len > AGENT_MAX_MSGLEN - 4) {
+            return _libssh2_error(agent->session, LIBSSH2_ERROR_AGENT_PROTOCOL,
+                                  "agent response too large");
+        }
         transctx->response = LIBSSH2_ALLOC(agent->session,
                                            transctx->response_len);
         if(!transctx->response)
@@ -482,6 +492,7 @@ agent_connect_unix(LIBSSH2_AGENT *agent)
 {
     const char *path;
     struct sockaddr_un s_un;
+    size_t plen;
 
     path = agent->identity_agent_path;
     if(!path) {
@@ -495,6 +506,13 @@ agent_connect_unix(LIBSSH2_AGENT *agent)
     if(agent->fd < 0)
         return _libssh2_error(agent->session, LIBSSH2_ERROR_BAD_SOCKET,
                               "failed creating socket");
+
+    plen = strlen(path);
+    if(plen >= sizeof(s_un.sun_path)) {
+        close(agent->fd);
+        return _libssh2_error(agent->session, LIBSSH2_ERROR_AGENT_PROTOCOL,
+                              "SSH_AUTH_SOCK path too long");
+    }
 
     s_un.sun_family = AF_UNIX;
     strncpy(s_un.sun_path, path, sizeof(s_un.sun_path));
@@ -520,6 +538,8 @@ agent_connect_unix(LIBSSH2_AGENT *agent)
                       flags, abstract);                              \
             if(rc < 0)                                               \
                 return rc;                                           \
+            else if(!rc)                                             \
+                return LIBSSH2_ERROR_SOCKET_DISCONNECT;              \
                                                                      \
             finished += rc;                                          \
         }                                                            \
@@ -590,6 +610,10 @@ agent_transact_unix(LIBSSH2_AGENT *agent, agent_transaction_ctx_t transctx)
                                   "agent recv failed");
         }
         transctx->response_len = _libssh2_ntohu32(buf);
+        if(transctx->response_len > AGENT_MAX_MSGLEN - 4) {
+            return _libssh2_error(agent->session, LIBSSH2_ERROR_AGENT_PROTOCOL,
+                                  "agent response too large");
+        }
         transctx->response = LIBSSH2_ALLOC(agent->session,
                                            transctx->response_len);
         if(!transctx->response)
@@ -644,7 +668,6 @@ static struct agent_ops agent_ops_unix = {
  * Markus Kuhn, Colin Watson, and CORE SDI S.A.
  */
 #define PAGEANT_COPYDATA_ID 0x804e50ba   /* random goop */
-#define PAGEANT_MAX_MSGLEN  8192
 
 static int
 agent_connect_pageant(LIBSSH2_AGENT *agent)
@@ -669,7 +692,7 @@ agent_transact_pageant(LIBSSH2_AGENT *agent, agent_transaction_ctx_t transctx)
     LRESULT id;
     COPYDATASTRUCT cds;
 
-    if(!transctx || 4 + transctx->request_len > PAGEANT_MAX_MSGLEN)
+    if(!transctx || transctx->request_len > PAGEANT_MAX_MSGLEN - 4)
         return _libssh2_error(agent->session, LIBSSH2_ERROR_INVAL,
                               "illegal input");
 
@@ -704,11 +727,11 @@ agent_transact_pageant(LIBSSH2_AGENT *agent, agent_transaction_ctx_t transctx)
     id = SendMessage(hwnd, WM_COPYDATA, (WPARAM) NULL, (LPARAM) &cds);
     if(id > 0) {
         transctx->response_len = _libssh2_ntohu32(p);
-        if(transctx->response_len > PAGEANT_MAX_MSGLEN) {
+        if(transctx->response_len > PAGEANT_MAX_MSGLEN - 4) {
             UnmapViewOfFile(p);
             CloseHandle(filemap);
             return _libssh2_error(agent->session, LIBSSH2_ERROR_AGENT_PROTOCOL,
-                                  "agent setup fail");
+                                  "agent response too large");
         }
         transctx->response = LIBSSH2_ALLOC(agent->session,
                                            transctx->response_len);
@@ -719,6 +742,12 @@ agent_transact_pageant(LIBSSH2_AGENT *agent, agent_transaction_ctx_t transctx)
                                   "agent malloc");
         }
         memcpy(transctx->response, p + 4, transctx->response_len);
+    }
+    else {
+        UnmapViewOfFile(p);
+        CloseHandle(filemap);
+        return _libssh2_error(agent->session, LIBSSH2_ERROR_AGENT_PROTOCOL,
+                              "pageant did not handle message");
     }
 
     UnmapViewOfFile(p);
@@ -816,13 +845,19 @@ agent_sign(LIBSSH2_SESSION *session, unsigned char **sig, size_t *sig_len,
     LIBSSH2_AGENT *agent = (LIBSSH2_AGENT *) (*abstract);
     agent_transaction_ctx_t transctx = &agent->transctx;
     struct agent_publickey *identity = agent->identity;
-    ssize_t len = 1 + 4 + identity->external.blob_len + 4 + data_len + 4;
-    ssize_t method_len;
+    size_t len, method_len, plain_len;
     unsigned char *s;
     int rc;
     unsigned char *method_name = NULL;
     uint32_t sign_flags = 0;
-    ssize_t plain_len;
+
+    len = 1 + 4 + 4 + 4;
+    if(identity->external.blob_len > UINT32_MAX - len ||
+       data_len > UINT32_MAX - len - identity->external.blob_len) {
+        return _libssh2_error(session, LIBSSH2_ERROR_OUT_OF_BOUNDARY,
+                              "Agent sign request too large");
+    }
+    len += identity->external.blob_len + data_len;
 
     /* Create a request to sign the data */
     if(transctx->state == agent_NB_state_init) {
@@ -876,8 +911,7 @@ agent_sign(LIBSSH2_SESSION *session, unsigned char **sig, size_t *sig_len,
 
     len = transctx->response_len;
     s = transctx->response;
-    len--;
-    if(len < 0) {
+    if(len < 1) {
         rc = LIBSSH2_ERROR_AGENT_PROTOCOL;
         goto error;
     }
@@ -885,26 +919,26 @@ agent_sign(LIBSSH2_SESSION *session, unsigned char **sig, size_t *sig_len,
         rc = LIBSSH2_ERROR_AGENT_PROTOCOL;
         goto error;
     }
+    len--;
     s++;
 
     /* Skip the entire length of the signature */
-    len -= 4;
-    if(len < 0) {
+    if(len < 4) {
         rc = LIBSSH2_ERROR_AGENT_PROTOCOL;
         goto error;
     }
+    len -= 4;
     s += 4;
 
     /* Skip signing method */
-    len -= 4;
-    if(len < 0) {
+    if(len < 4) {
         rc = LIBSSH2_ERROR_AGENT_PROTOCOL;
         goto error;
     }
     method_len = _libssh2_ntohu32(s);
+    len -= 4;
     s += 4;
-    len -= method_len;
-    if(len < 0) {
+    if(len < method_len) {
         rc = LIBSSH2_ERROR_AGENT_PROTOCOL;
         goto error;
     }
@@ -916,13 +950,14 @@ agent_sign(LIBSSH2_SESSION *session, unsigned char **sig, size_t *sig_len,
         goto error;
     }
     memcpy(method_name, s, method_len);
+    len -= method_len;
     s += method_len;
 
     plain_len = plain_method((char *)session->userauth_pblc_method,
                              session->userauth_pblc_method_len);
 
     /* check to see if we match requested */
-    if(((size_t)method_len != session->userauth_pblc_method_len &&
+    if((method_len != session->userauth_pblc_method_len &&
         method_len != plain_len) ||
        memcmp(method_name, session->userauth_pblc_method, method_len)) {
         _libssh2_debug((session,
@@ -935,15 +970,14 @@ agent_sign(LIBSSH2_SESSION *session, unsigned char **sig, size_t *sig_len,
     }
 
     /* Read the signature */
-    len -= 4;
-    if(len < 0) {
+    if(len < 4) {
         rc = LIBSSH2_ERROR_AGENT_PROTOCOL;
         goto error;
     }
     *sig_len = _libssh2_ntohu32(s);
+    len -= 4;
     s += 4;
-    len -= *sig_len;
-    if(len < 0) {
+    if(len < *sig_len) {
         rc = LIBSSH2_ERROR_AGENT_PROTOCOL;
         goto error;
     }
@@ -975,7 +1009,8 @@ static int
 agent_list_identities(LIBSSH2_AGENT *agent)
 {
     agent_transaction_ctx_t transctx = &agent->transctx;
-    ssize_t len, num_identities;
+    ssize_t len;
+    size_t num_identities;
     unsigned char *s;
     int rc;
     unsigned char c = SSH2_AGENTC_REQUEST_IDENTITIES;
@@ -1008,8 +1043,7 @@ agent_list_identities(LIBSSH2_AGENT *agent)
 
     len = transctx->response_len;
     s = transctx->response;
-    len--;
-    if(len < 0) {
+    if(len < 1) {
         rc = LIBSSH2_ERROR_AGENT_PROTOCOL;
         goto error;
     }
@@ -1017,24 +1051,29 @@ agent_list_identities(LIBSSH2_AGENT *agent)
         rc = LIBSSH2_ERROR_AGENT_PROTOCOL;
         goto error;
     }
+    len--;
     s++;
 
     /* Read the length of identities */
-    len -= 4;
-    if(len < 0) {
+    if(len < 4) {
         rc = LIBSSH2_ERROR_AGENT_PROTOCOL;
         goto error;
     }
     num_identities = _libssh2_ntohu32(s);
+    len -= 4;
     s += 4;
+
+    if(num_identities > 1024) {
+        rc = LIBSSH2_ERROR_OUT_OF_BOUNDARY;
+        goto error;
+    }
 
     while(num_identities--) {
         struct agent_publickey *identity;
         size_t comment_len;
 
         /* Read the length of the blob */
-        len -= 4;
-        if(len < 0) {
+        if(len < 4) {
             rc = LIBSSH2_ERROR_AGENT_PROTOCOL;
             goto error;
         }
@@ -1044,11 +1083,16 @@ agent_list_identities(LIBSSH2_AGENT *agent)
             goto error;
         }
         identity->external.blob_len = _libssh2_ntohu32(s);
+        len -= 4;
         s += 4;
 
+        if(identity->external.blob_len > (256 * 1024)) {
+            rc = LIBSSH2_ERROR_OUT_OF_BOUNDARY;
+            LIBSSH2_FREE(agent->session, identity);
+            goto error;
+        }
         /* Read the blob */
-        len -= identity->external.blob_len;
-        if(len < 0) {
+        if((size_t)len < identity->external.blob_len) {
             rc = LIBSSH2_ERROR_AGENT_PROTOCOL;
             LIBSSH2_FREE(agent->session, identity);
             goto error;
@@ -1062,19 +1106,26 @@ agent_list_identities(LIBSSH2_AGENT *agent)
             goto error;
         }
         memcpy(identity->external.blob, s, identity->external.blob_len);
+        len -= identity->external.blob_len;
         s += identity->external.blob_len;
 
         /* Read the length of the comment */
-        len -= 4;
-        if(len < 0) {
+        if(len < 4) {
             rc = LIBSSH2_ERROR_AGENT_PROTOCOL;
             LIBSSH2_FREE(agent->session, identity->external.blob);
             LIBSSH2_FREE(agent->session, identity);
             goto error;
         }
         comment_len = _libssh2_ntohu32(s);
+        len -= 4;
         s += 4;
 
+        if(comment_len > (64 * 1024)) {
+            rc = LIBSSH2_ERROR_OUT_OF_BOUNDARY;
+            LIBSSH2_FREE(agent->session, identity->external.blob);
+            LIBSSH2_FREE(agent->session, identity);
+            goto error;
+        }
         if(comment_len > (size_t)len) {
             rc = LIBSSH2_ERROR_AGENT_PROTOCOL;
             LIBSSH2_FREE(agent->session, identity->external.blob);
@@ -1354,9 +1405,11 @@ libssh2_agent_set_identity_path(LIBSSH2_AGENT *agent, const char *path)
         size_t path_len = strlen(path);
         if(path_len < SIZE_MAX - 1) {
             char *path_buf = LIBSSH2_ALLOC(agent->session, path_len + 1);
-            memcpy(path_buf, path, path_len);
-            path_buf[path_len] = '\0';
-            agent->identity_agent_path = path_buf;
+            if(path_buf) {
+                memcpy(path_buf, path, path_len);
+                path_buf[path_len] = '\0';
+                agent->identity_agent_path = path_buf;
+            }
         }
     }
 }

@@ -220,6 +220,7 @@ int olibssh_transport_read(LIBSSH2_SESSION *session, SSHReactor *reactor)
                /* etm size field is not encrypted */
                memcpy(block, &p->buf[p->readidx], 4);
                memcpy(p->init, &p->buf[p->readidx], 4);
+               p->packet_length = _libssh2_ntohu32(block);
            }
            else if(encrypted && session->remote.crypt->get_len) {
                unsigned int len = 0;
@@ -286,7 +287,6 @@ int olibssh_transport_read(LIBSSH2_SESSION *session, SSHReactor *reactor)
                if(etm) {
                    /* we collect entire undecrypted packet including the
                       packet length field that we run MAC over */
-                   p->packet_length = _libssh2_ntohu32(block);
                    total_num = 4 + p->packet_length +
                        remote_mac->mac_len;
                }
@@ -651,7 +651,8 @@ fullpacket_dispatch(LIBSSH2_SESSION *session, int encrypted, SSHReactor *reactor
          * buffer. Note that 'payload_len' here is the packet_length
          * field which includes the padding but not the MAC.
          */
-        if(memcmp(macbuf, p->payload + p->total_num - mac_len, mac_len)) {
+        if(_libssh2_timingsafe_bcmp(macbuf, p->payload + p->total_num - mac_len,
+                                    mac_len)) {
             _libssh2_debug((session, LIBSSH2_TRACE_SOCKET,
                            "Failed MAC check"));
             macstate = LIBSSH2_MAC_INVALID;
@@ -668,6 +669,10 @@ fullpacket_dispatch(LIBSSH2_SESSION *session, int encrypted, SSHReactor *reactor
             int blocksize = session->remote.crypt->blocksize;
 
             first_block[0] = 0;
+
+            if(p->total_num < mac_len + 4 + (size_t)blocksize) {
+                return LIBSSH2_ERROR_DECRYPT;
+            }
 
             rc = decrypt(session, p->payload + 4,
                          first_block, blocksize, FIRST_BLOCK);
@@ -991,7 +996,8 @@ dispatch_packet(SSHReactor *reactor, LIBSSH2_SESSION *session, unsigned char *da
             buf.len = datalen;
             buf.dataptr += 1; /* advance past type */
 
-            if(_libssh2_get_u32(&buf, &nr_extensions) != 0) {
+            if(_libssh2_get_u32(&buf, &nr_extensions) != 0 ||
+               nr_extensions >= 1024) {
                 rc = _libssh2_error(session, LIBSSH2_ERROR_PROTO,
                                     "Invalid extension info received");
             }
@@ -1005,8 +1011,10 @@ dispatch_packet(SSHReactor *reactor, LIBSSH2_SESSION *session, unsigned char *da
 
                 nr_extensions -= 1;
 
-                _libssh2_get_string(&buf, &name, &name_len);
-                _libssh2_get_string(&buf, &value, &value_len);
+                if(_libssh2_get_string(&buf, &name, &name_len))
+                    break;
+                if(_libssh2_get_string(&buf, &value, &value_len))
+                    break;
 
                 if(name && value) {
                     _libssh2_debug((session,

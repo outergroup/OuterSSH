@@ -158,6 +158,8 @@ static int kexinit_received(LIBSSH2_SESSION *session, OLIBSSHKeyExchange *exchan
 {
     if(kex_agree_methods(session, session->remote.kexinit, session->remote.kexinit_len))
         return LIBSSH2_ERROR_KEX_FAILURE;
+    if(!session->kex->exchange_keys)
+        return LIBSSH2_ERROR_KEX_FAILURE;
     exchange->state->cleanup = session->kex->cleanup;
     return session->kex->exchange_keys(session, &exchange->state->key_state);
 }
@@ -467,6 +469,8 @@ diffie_hellman_state_cleanup(LIBSSH2_SESSION * session,
     }
 
     if(exchange_state->k_value) {
+        _libssh2_explicit_zero(exchange_state->k_value,
+                               exchange_state->k_value_len);
         LIBSSH2_FREE(session, exchange_state->k_value);
         exchange_state->k_value = NULL;
     }
@@ -770,8 +774,12 @@ static int dh_reply_received(LIBSSH2_SESSION *session, OLIBSSHKeyExchange *excha
     }
 
     /* Compute the shared secret */
-    libssh2_dh_secret(&exchange_state->x, exchange_state->k,
-                      exchange_state->f, p, exchange_state->ctx);
+    if(libssh2_dh_secret(&exchange_state->x, exchange_state->k,
+                         exchange_state->f, p, exchange_state->ctx)) {
+        ret = _libssh2_error(session, LIBSSH2_ERROR_KEX_FAILURE,
+                             "Invalid DH-SHA f value");
+        goto failed;
+    }
     exchange_state->k_value_len = _libssh2_bn_bytes(exchange_state->k) + 5;
     if(_libssh2_bn_bits(exchange_state->k) % 8) {
         /* don't need leading 00 */
@@ -1613,6 +1621,13 @@ static int dh_group_received(LIBSSH2_SESSION *session, OLIBSSHKeyExchange *excha
         goto failed;
     }
 
+    if(_libssh2_bn_bits(key_state->p) < LIBSSH2_DH_GEX_MINGROUP ||
+       _libssh2_bn_bits(key_state->p) > LIBSSH2_DH_GEX_MAXGROUP) {
+        ret = _libssh2_error(session, LIBSSH2_ERROR_PROTO,
+                             "DH group p out of range");
+        goto failed;
+    }
+
     if(_libssh2_bn_from_bin(key_state->g, g_len, g)) {
         ret = _libssh2_error(session, LIBSSH2_ERROR_PROTO,
                              "Invalid DH group g");
@@ -1798,6 +1813,8 @@ ecdh_exchange_state_cleanup(LIBSSH2_SESSION * session,
     exchange_state->k = NULL;
 
     if(exchange_state->k_value) {
+        _libssh2_explicit_zero(exchange_state->k_value,
+                               exchange_state->k_value_len);
         LIBSSH2_FREE(session, exchange_state->k_value);
         exchange_state->k_value = NULL;
     }
@@ -2367,6 +2384,8 @@ curve25519_exchange_state_cleanup(LIBSSH2_SESSION * session,
     exchange_state->k = NULL;
 
     if(exchange_state->k_value) {
+        _libssh2_explicit_zero(exchange_state->k_value,
+                               exchange_state->k_value_len);
         LIBSSH2_FREE(session, exchange_state->k_value);
         exchange_state->k_value = NULL;
     }
@@ -3454,7 +3473,8 @@ static int kex_agree_kex_hostkey(LIBSSH2_SESSION * session, unsigned char *kex,
                 /* We've agreed on a key exchange method,
                  * Can we agree on a hostkey that works with this kex?
                  */
-                if(kex_agree_hostkey(session, method->flags, hostkey,
+                if(method->exchange_keys &&
+                   kex_agree_hostkey(session, method->flags, hostkey,
                                      hostkey_len) == 0) {
                     session->kex = method;
                     if(session->burn_optimistic_kexinit && (kex == q)) {
@@ -3476,7 +3496,7 @@ static int kex_agree_kex_hostkey(LIBSSH2_SESSION * session, unsigned char *kex,
         s = _libssh2_kex_agree_instr(kex, kex_len,
                                      (const unsigned char *) (*kexp)->name,
                                      strlen((*kexp)->name));
-        if(s) {
+        if(s && (*kexp)->exchange_keys) {
             /* We've agreed on a key exchange method,
              * Can we agree on a hostkey that works with this kex?
              */
@@ -3677,7 +3697,7 @@ static int kex_agree_methods(LIBSSH2_SESSION * session, unsigned char *data,
                              size_t data_len)
 {
     unsigned char *kex, *hostkey, *crypt_cs, *crypt_sc, *comp_cs, *comp_sc,
-        *mac_cs, *mac_sc;
+        *mac_cs, *mac_sc, *lang;
     size_t kex_len, hostkey_len, crypt_cs_len, crypt_sc_len, comp_cs_len;
     size_t comp_sc_len, mac_cs_len, mac_sc_len;
     struct string_buf buf;
@@ -3709,6 +3729,10 @@ static int kex_agree_methods(LIBSSH2_SESSION * session, unsigned char *data,
     if(_libssh2_get_string(&buf, &comp_cs, &comp_cs_len))
         return -1;
     if(_libssh2_get_string(&buf, &comp_sc, &comp_sc_len))
+        return -1;
+    if(_libssh2_get_string(&buf, &lang, NULL))
+        return -1;
+    if(_libssh2_get_string(&buf, &lang, NULL))
         return -1;
 
     /* If the server sent an optimistic packet, assume that it guessed wrong.

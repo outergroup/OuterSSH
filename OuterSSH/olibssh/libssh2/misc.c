@@ -790,6 +790,17 @@ void _libssh2_xor_data(unsigned char *output,
         *output++ = *input1++ ^ *input2++;
 }
 
+int _libssh2_timingsafe_bcmp(const void *b1, const void *b2, size_t n)
+{
+    const unsigned char *p1 = (const unsigned char *)b1;
+    const unsigned char *p2 = (const unsigned char *)b2;
+    unsigned char ret = 0;
+
+    for(; n > 0; n--)
+        ret |= *p1++ ^ *p2++;
+    return ret != 0;
+}
+
 #ifdef LIBSSH2_MEMZERO
 static void * (* const volatile memset_libssh)(void *, int, size_t) = memset;
 

@@ -177,12 +177,15 @@ knownhost_add(LIBSSH2_KNOWNHOSTS *hosts,
             goto error;
 
         if(!ptr || ptrlen == 0) {
+            if(ptr)
+                LIBSSH2_FREE(hosts->session, ptr);
             rc = _libssh2_error(hosts->session, LIBSSH2_ERROR_INVAL,
                                 "Base64 decoded value is invalid");
             goto error;
         }
 
         if(!salt) {
+            LIBSSH2_FREE(hosts->session, ptr);
             rc = _libssh2_error(hosts->session, LIBSSH2_ERROR_INVAL,
                                 "Salt is NULL");
             goto error;
@@ -199,6 +202,8 @@ knownhost_add(LIBSSH2_KNOWNHOSTS *hosts,
             goto error;
 
         if(!ptr || ptrlen == 0) {
+            if(ptr)
+                LIBSSH2_FREE(hosts->session, ptr);
             rc = _libssh2_error(hosts->session, LIBSSH2_ERROR_INVAL,
                                 "Base64 decoded value is invalid");
             goto error;
@@ -443,18 +448,17 @@ knownhost_check(LIBSSH2_KNOWNHOSTS *hosts,
                     */
                     unsigned char hash[SHA_DIGEST_LENGTH];
                     libssh2_hmac_ctx ctx;
-                    if(!_libssh2_hmac_ctx_init(&ctx))
-                        break;
 
                     if(SHA_DIGEST_LENGTH != node->name_len) {
                         /* the name hash length must be the sha1 size or
                            we can't match it */
                         break;
                     }
-                    if(!_libssh2_hmac_sha1_init(&ctx,
-                                                node->salt, node->salt_len))
+                    if(!_libssh2_hmac_ctx_init(&ctx))
                         break;
-                    if(!_libssh2_hmac_update(&ctx, host, strlen(host)) ||
+                    if(!_libssh2_hmac_sha1_init(&ctx,
+                                                node->salt, node->salt_len) ||
+                       !_libssh2_hmac_update(&ctx, host, strlen(host)) ||
                        !_libssh2_hmac_final(&ctx, hash)) {
                         _libssh2_hmac_cleanup(&ctx);
                         break;
@@ -851,7 +855,7 @@ static int hostline(LIBSSH2_KNOWNHOSTS *hosts,
     }
 
     /* Figure out host format */
-    if((hostlen > 2) && memcmp(host, "|1|", 3)) {
+    if((hostlen < 3) || memcmp(host, "|1|", 3)) {
         /* old style plain text: [name]([,][name])*
 
            for the sake of simplicity, we add them as separate hosts with the

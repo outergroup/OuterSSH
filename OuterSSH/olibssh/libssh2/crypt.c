@@ -468,6 +468,8 @@ crypt_encrypt_chacha20_poly_buffer(LIBSSH2_SESSION * session,
         else {
             /* buf is full packet including size and auth tag but buf_len
                doesn't include size */
+            if(buf_len < 4)
+                return LIBSSH2_ERROR_DECRYPT;
             ret = olibssh_chachapoly_crypt(&ctx->chachapoly_ctx, seqno, buf, buf,
                                    ((u_int)buf_len), 4, ctx->encrypt);
 

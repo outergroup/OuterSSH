@@ -208,7 +208,7 @@ hostkey_method_ssh_rsa_sig_verify(LIBSSH2_SESSION * session,
     (void)session;
 
     /* Skip past keyname_len(4) + keyname(7){"ssh-rsa"} + signature_len(4) */
-    if(sig_len < 15)
+    if(sig_len <= 15)
         return -1;
 
     sig += 15;
@@ -283,7 +283,7 @@ hostkey_method_ssh_rsa_sha2_256_sig_verify(LIBSSH2_SESSION * session,
 
     /* Skip past keyname_len(4) + keyname(12){"rsa-sha2-256"} +
        signature_len(4) */
-    if(sig_len < 20)
+    if(sig_len <= 20)
         return -1;
 
     sig += 20;
@@ -358,7 +358,7 @@ hostkey_method_ssh_rsa_sha2_512_sig_verify(LIBSSH2_SESSION * session,
 
     /* Skip past keyname_len(4) + keyname(12){"rsa-sha2-512"} +
        signature_len(4) */
-    if(sig_len < 20)
+    if(sig_len <= 20)
         return -1;
 
     sig += 20;
@@ -480,15 +480,77 @@ static const LIBSSH2_HOSTKEY_METHOD hostkey_method_ssh_rsa_sha2_512 = {
 
 #endif /* LIBSSH2_RSA_SHA2 */
 
+#if LIBSSH2_RSA_SHA1 || LIBSSH2_RSA_SHA2
+/*
+ * hostkey_method_ssh_rsa_cert_init
+ *
+ * Initialize the server hostkey cert
+ */
+static int
+hostkey_method_ssh_rsa_cert_init(LIBSSH2_SESSION * session,
+                                 const unsigned char *hostkey_data,
+                                 size_t hostkey_data_len,
+                                 void **abstract)
+{
+    libssh2_rsa_ctx *rsactx;
+    unsigned char *e, *n, *nonce;
+    size_t e_len, n_len, nonce_len;
+    struct string_buf buf;
+
+    if(*abstract) {
+        hostkey_method_ssh_rsa_dtor(session, abstract);
+        *abstract = NULL;
+    }
+
+    /* 4 + 28 + 4 + 16 + 4 + 4 */
+    if(hostkey_data_len < 60) {
+        _libssh2_debug((session, LIBSSH2_TRACE_ERROR,
+                       "host key length too short"));
+        return -1;
+    }
+
+    buf.data = (unsigned char *)LIBSSH2_UNCONST(hostkey_data);
+    buf.dataptr = buf.data;
+    buf.len = hostkey_data_len;
+
+    if(_libssh2_match_string(&buf, "ssh-rsa-cert-v01@openssh.com"))
+        return -1;
+
+    /* nonce - must be min of 16 bytes */
+    if(_libssh2_get_string(&buf, &nonce, &nonce_len) || nonce_len < 16)
+        return -1;
+
+    if(_libssh2_get_string(&buf, &e, &e_len))
+        return -1;
+
+    if(_libssh2_get_string(&buf, &n, &n_len))
+        return -1;
+
+    /* certs carry more metadata after the key, so there is no eob check */
+
+    if(_libssh2_rsa_new(&rsactx,
+                        e, (unsigned long)e_len,
+                        n, (unsigned long)n_len,
+                        NULL, 0, NULL, 0, NULL, 0,
+                        NULL, 0, NULL, 0, NULL, 0)) {
+        return -1;
+    }
+
+    *abstract = rsactx;
+
+    return 0;
+}
+#endif /* LIBSSH2_RSA_SHA1 || LIBSSH2_RSA_SHA2 */
+
 #if LIBSSH2_RSA_SHA1
 
 static const LIBSSH2_HOSTKEY_METHOD hostkey_method_ssh_rsa_cert = {
     "ssh-rsa-cert-v01@openssh.com",
     SHA_DIGEST_LENGTH,
-    NULL,
+    hostkey_method_ssh_rsa_cert_init,
     hostkey_method_ssh_rsa_initPEM,
     hostkey_method_ssh_rsa_initPEMFromMemory,
-    NULL,
+    hostkey_method_ssh_rsa_sig_verify,
     hostkey_method_ssh_rsa_signv,
     NULL,                       /* encrypt */
     hostkey_method_ssh_rsa_dtor,
@@ -501,10 +563,10 @@ static const LIBSSH2_HOSTKEY_METHOD hostkey_method_ssh_rsa_cert = {
 static const LIBSSH2_HOSTKEY_METHOD hostkey_method_ssh_rsa_sha2_256_cert = {
      "rsa-sha2-256-cert-v01@openssh.com",
      SHA256_DIGEST_LENGTH,
-     NULL,
+     hostkey_method_ssh_rsa_cert_init,
      hostkey_method_ssh_rsa_initPEM,
      hostkey_method_ssh_rsa_initPEMFromMemory,
-     NULL,
+     hostkey_method_ssh_rsa_sha2_256_sig_verify,
      hostkey_method_ssh_rsa_sha2_256_signv,
      NULL,                       /* encrypt */
      hostkey_method_ssh_rsa_dtor,
@@ -513,10 +575,10 @@ static const LIBSSH2_HOSTKEY_METHOD hostkey_method_ssh_rsa_sha2_256_cert = {
 static const LIBSSH2_HOSTKEY_METHOD hostkey_method_ssh_rsa_sha2_512_cert = {
      "rsa-sha2-512-cert-v01@openssh.com",
      SHA512_DIGEST_LENGTH,
-     NULL,
+     hostkey_method_ssh_rsa_cert_init,
      hostkey_method_ssh_rsa_initPEM,
      hostkey_method_ssh_rsa_initPEMFromMemory,
-     NULL,
+     hostkey_method_ssh_rsa_sha2_512_sig_verify,
      hostkey_method_ssh_rsa_sha2_512_signv,
      NULL,                       /* encrypt */
      hostkey_method_ssh_rsa_dtor,
@@ -1080,13 +1142,108 @@ static const LIBSSH2_HOSTKEY_METHOD hostkey_method_ecdsa_ssh_nistp521 = {
     hostkey_method_ssh_ecdsa_dtor,
 };
 
+/*
+ * hostkey_method_ssh_ecdsa_cert_init
+ *
+ * Initialize the server hostkey cert
+ */
+static int
+hostkey_method_ssh_ecdsa_cert_init(LIBSSH2_SESSION * session,
+                                   const unsigned char *hostkey_data,
+                                   size_t hostkey_data_len,
+                                   void **abstract)
+{
+    libssh2_ecdsa_ctx *ecdsactx = NULL;
+    unsigned char *type_str, *domain, *public_key, *nonce;
+    size_t key_len, len, nonce_len;
+    libssh2_curve_type type;
+    struct string_buf buf;
+
+    if(abstract && *abstract) {
+        hostkey_method_ssh_ecdsa_dtor(session, abstract);
+        *abstract = NULL;
+    }
+
+    /* Minimum size for a nistp256 certificate with a 16-byte nonce. */
+    if(hostkey_data_len < 145) {
+        _libssh2_debug((session, LIBSSH2_TRACE_ERROR,
+                       "host key length too short"));
+        return -1;
+    }
+
+    buf.data = (unsigned char *)LIBSSH2_UNCONST(hostkey_data);
+    buf.dataptr = buf.data;
+    buf.len = hostkey_data_len;
+
+    if(_libssh2_get_string(&buf, &type_str, &len))
+        return -1;
+
+    /* cert type string must match the negotiated hostkey method */
+    if(len != strlen(session->hostkey->name) ||
+       memcmp(type_str, session->hostkey->name, len) != 0)
+        return -1;
+
+    if(len == 40 &&
+       memcmp(type_str, "ecdsa-sha2-nistp256-cert-v01@openssh.com", 40) == 0) {
+        type = LIBSSH2_EC_CURVE_NISTP256;
+    }
+    else if(len == 40 &&
+            memcmp(type_str,
+                   "ecdsa-sha2-nistp384-cert-v01@openssh.com", 40) == 0) {
+        type = LIBSSH2_EC_CURVE_NISTP384;
+    }
+    else if(len == 40 &&
+            memcmp(type_str,
+                   "ecdsa-sha2-nistp521-cert-v01@openssh.com", 40) == 0) {
+        type = LIBSSH2_EC_CURVE_NISTP521;
+    }
+    else {
+        return -1;
+    }
+
+    /* nonce - must be min of 16 bytes */
+    if(_libssh2_get_string(&buf, &nonce, &nonce_len) || nonce_len < 16)
+        return -1;
+
+    if(_libssh2_get_string(&buf, &domain, &len) || len != 8)
+        return -1;
+
+    if(type == LIBSSH2_EC_CURVE_NISTP256 &&
+       strncmp((char *)domain, "nistp256", 8) != 0) {
+        return -1;
+    }
+    else if(type == LIBSSH2_EC_CURVE_NISTP384 &&
+            strncmp((char *)domain, "nistp384", 8) != 0) {
+        return -1;
+    }
+    else if(type == LIBSSH2_EC_CURVE_NISTP521 &&
+            strncmp((char *)domain, "nistp521", 8) != 0) {
+        return -1;
+    }
+
+    /* public key */
+    if(_libssh2_get_string(&buf, &public_key, &key_len))
+        return -1;
+
+    /* certs carry more metadata after the key, so there is no eob check */
+
+    if(_libssh2_ecdsa_curve_name_with_octal_new(&ecdsactx, public_key,
+                                                key_len, type))
+        return -1;
+
+    if(abstract)
+        *abstract = ecdsactx;
+
+    return 0;
+}
+
 static const LIBSSH2_HOSTKEY_METHOD hostkey_method_ecdsa_ssh_nistp256_cert = {
     "ecdsa-sha2-nistp256-cert-v01@openssh.com",
     SHA256_DIGEST_LENGTH,
-    NULL,
+    hostkey_method_ssh_ecdsa_cert_init,
     hostkey_method_ssh_ecdsa_initPEM,
     hostkey_method_ssh_ecdsa_initPEMFromMemory,
-    NULL,
+    hostkey_method_ssh_ecdsa_sig_verify,
     hostkey_method_ssh_ecdsa_signv,
     NULL,                       /* encrypt */
     hostkey_method_ssh_ecdsa_dtor,
@@ -1095,10 +1252,10 @@ static const LIBSSH2_HOSTKEY_METHOD hostkey_method_ecdsa_ssh_nistp256_cert = {
 static const LIBSSH2_HOSTKEY_METHOD hostkey_method_ecdsa_ssh_nistp384_cert = {
     "ecdsa-sha2-nistp384-cert-v01@openssh.com",
     SHA384_DIGEST_LENGTH,
-    NULL,
+    hostkey_method_ssh_ecdsa_cert_init,
     hostkey_method_ssh_ecdsa_initPEM,
     hostkey_method_ssh_ecdsa_initPEMFromMemory,
-    NULL,
+    hostkey_method_ssh_ecdsa_sig_verify,
     hostkey_method_ssh_ecdsa_signv,
     NULL,                       /* encrypt */
     hostkey_method_ssh_ecdsa_dtor,
@@ -1107,10 +1264,10 @@ static const LIBSSH2_HOSTKEY_METHOD hostkey_method_ecdsa_ssh_nistp384_cert = {
 static const LIBSSH2_HOSTKEY_METHOD hostkey_method_ecdsa_ssh_nistp521_cert = {
     "ecdsa-sha2-nistp521-cert-v01@openssh.com",
     SHA512_DIGEST_LENGTH,
-    NULL,
+    hostkey_method_ssh_ecdsa_cert_init,
     hostkey_method_ssh_ecdsa_initPEM,
     hostkey_method_ssh_ecdsa_initPEMFromMemory,
-    NULL,
+    hostkey_method_ssh_ecdsa_sig_verify,
     hostkey_method_ssh_ecdsa_signv,
     NULL,                       /* encrypt */
     hostkey_method_ssh_ecdsa_dtor,
@@ -1167,6 +1324,61 @@ hostkey_method_ssh_ed25519_init(LIBSSH2_SESSION * session,
 
     if(!_libssh2_eob(&buf))
         return -1;
+
+    if(_libssh2_ed25519_new_public(&ctx, session, key, key_len) != 0) {
+        return -1;
+    }
+
+    *abstract = ctx;
+
+    return 0;
+}
+
+/*
+ * hostkey_method_ssh_ed25519_cert_init
+ *
+ * Initialize the server hostkey cert
+ */
+static int
+hostkey_method_ssh_ed25519_cert_init(LIBSSH2_SESSION * session,
+                                     const unsigned char *hostkey_data,
+                                     size_t hostkey_data_len,
+                                     void **abstract)
+{
+    size_t key_len, nonce_len;
+    unsigned char *key;
+    unsigned char *nonce;
+    libssh2_ed25519_ctx *ctx = NULL;
+    struct string_buf buf;
+
+    if(*abstract) {
+        hostkey_method_ssh_ed25519_dtor(session, abstract);
+        *abstract = NULL;
+    }
+
+    /* 4 + 32 + 4 + 16 + 4 */
+    if(hostkey_data_len < 60) {
+        _libssh2_debug((session, LIBSSH2_TRACE_ERROR,
+                       "host key length too short"));
+        return -1;
+    }
+
+    buf.data = (unsigned char *)LIBSSH2_UNCONST(hostkey_data);
+    buf.dataptr = buf.data;
+    buf.len = hostkey_data_len;
+
+    if(_libssh2_match_string(&buf, "ssh-ed25519-cert-v01@openssh.com"))
+        return -1;
+
+    /* nonce - must be min of 16 bytes */
+    if(_libssh2_get_string(&buf, &nonce, &nonce_len) || nonce_len < 16)
+        return -1;
+
+    /* public key */
+    if(_libssh2_get_string(&buf, &key, &key_len))
+        return -1;
+
+    /* certs carry more metadata after the key, so there is no eob check */
 
     if(_libssh2_ed25519_new_public(&ctx, session, key, key_len) != 0) {
         return -1;
@@ -1256,7 +1468,7 @@ hostkey_method_ssh_ed25519_sig_verify(LIBSSH2_SESSION * session,
     libssh2_ed25519_ctx *ctx = (libssh2_ed25519_ctx *) (*abstract);
     (void)session;
 
-    if(sig_len < 19)
+    if(sig_len <= 19)
         return -1;
 
     /* Skip past keyname_len(4) + keyname(11){"ssh-ed25519"} +
@@ -1329,7 +1541,7 @@ static const LIBSSH2_HOSTKEY_METHOD hostkey_method_ssh_ed25519 = {
 static const LIBSSH2_HOSTKEY_METHOD hostkey_method_ssh_ed25519_cert = {
     "ssh-ed25519-cert-v01@openssh.com",
     SHA256_DIGEST_LENGTH,
-    hostkey_method_ssh_ed25519_init,
+    hostkey_method_ssh_ed25519_cert_init,
     hostkey_method_ssh_ed25519_initPEM,
     hostkey_method_ssh_ed25519_initPEMFromMemory,
     hostkey_method_ssh_ed25519_sig_verify,
@@ -1346,29 +1558,41 @@ static const LIBSSH2_HOSTKEY_METHOD *hostkey_methods[] = {
     &hostkey_method_ecdsa_ssh_nistp256,
     &hostkey_method_ecdsa_ssh_nistp384,
     &hostkey_method_ecdsa_ssh_nistp521,
-    &hostkey_method_ecdsa_ssh_nistp256_cert,
-    &hostkey_method_ecdsa_ssh_nistp384_cert,
-    &hostkey_method_ecdsa_ssh_nistp521_cert,
 #endif
 #if LIBSSH2_ED25519
     &hostkey_method_ssh_ed25519,
-    &hostkey_method_ssh_ed25519_cert,
 #endif
 #if LIBSSH2_RSA
 #if LIBSSH2_RSA_SHA2
     &hostkey_method_ssh_rsa_sha2_512,
     &hostkey_method_ssh_rsa_sha2_256,
-    &hostkey_method_ssh_rsa_sha2_512_cert,
-    &hostkey_method_ssh_rsa_sha2_256_cert,
 #endif /* LIBSSH2_RSA_SHA2 */
 #if LIBSSH2_RSA_SHA1
     &hostkey_method_ssh_rsa,
-    &hostkey_method_ssh_rsa_cert,
 #endif /* LIBSSH2_RSA_SHA1 */
 #endif /* LIBSSH2_RSA */
 #if LIBSSH2_DSA
     &hostkey_method_ssh_dss,
 #endif /* LIBSSH2_DSA */
+    /* OLIBSSH: certificates are accepted as plain host keys, so they are
+       negotiated only when the server offers no plain key we support. */
+#if LIBSSH2_ECDSA
+    &hostkey_method_ecdsa_ssh_nistp256_cert,
+    &hostkey_method_ecdsa_ssh_nistp384_cert,
+    &hostkey_method_ecdsa_ssh_nistp521_cert,
+#endif
+#if LIBSSH2_ED25519
+    &hostkey_method_ssh_ed25519_cert,
+#endif
+#if LIBSSH2_RSA
+#if LIBSSH2_RSA_SHA2
+    &hostkey_method_ssh_rsa_sha2_512_cert,
+    &hostkey_method_ssh_rsa_sha2_256_cert,
+#endif /* LIBSSH2_RSA_SHA2 */
+#if LIBSSH2_RSA_SHA1
+    &hostkey_method_ssh_rsa_cert,
+#endif /* LIBSSH2_RSA_SHA1 */
+#endif /* LIBSSH2_RSA */
     NULL
 };
 

@@ -2088,22 +2088,26 @@ _libssh2_wincng_uncompressed_point_from_publickey(
         0,
         &ecc_blob_len,
         0);
-    if(BCRYPT_SUCCESS(status) && ecc_blob_len > 0) {
-        ecc_blob = LIBSSH2_ALLOC(session, ecc_blob_len);
-        if(!ecc_blob) {
-            result = LIBSSH2_ERROR_ALLOC;
-            goto cleanup;
-        }
-
-        status = BCryptExportKey(key,
-            NULL,
-            BCRYPT_ECCPUBLIC_BLOB,
-            (PUCHAR)ecc_blob,
-            ecc_blob_len,
-            &ecc_blob_len,
-            0);
+    if(!BCRYPT_SUCCESS(status) || ecc_blob_len == 0) {
+        result = _libssh2_error(session,
+            LIBSSH2_ERROR_PUBLICKEY_PROTOCOL,
+            "Preparing to decode the ECC public key failed");
+        goto cleanup;
     }
 
+    ecc_blob = LIBSSH2_ALLOC(session, ecc_blob_len);
+    if(!ecc_blob) {
+        result = LIBSSH2_ERROR_ALLOC;
+        goto cleanup;
+    }
+
+    status = BCryptExportKey(key,
+        NULL,
+        BCRYPT_ECCPUBLIC_BLOB,
+        (PUCHAR)ecc_blob,
+        ecc_blob_len,
+        &ecc_blob_len,
+        0);
     if(!BCRYPT_SUCCESS(status)) {
         result = _libssh2_error(session,
             LIBSSH2_ERROR_PUBLICKEY_PROTOCOL,
@@ -2147,14 +2151,16 @@ static void
 _libssh_wincng_reverse_bytes(IN PUCHAR buffer,
                              IN size_t buffer_len)
 {
-    PUCHAR start = buffer;
-    PUCHAR end = buffer + buffer_len - 1;
-    while(start < end) {
-        unsigned char tmp = *end;
-        *end = *start;
-        *start = tmp;
-        start++;
-        end--;
+    if(buffer && buffer_len >= 2) {
+        PUCHAR start = buffer;
+        PUCHAR end = buffer + buffer_len - 1;
+        while(start < end) {
+            unsigned char tmp = *end;
+            *end = *start;
+            *start = tmp;
+            start++;
+            end--;
+        }
     }
 }
 
@@ -2676,21 +2682,31 @@ _libssh2_wincng_ecdsa_sign(IN LIBSSH2_SESSION *session,
         cng_signature_len / 2 + 5;  /* mpint(s) */
 
     *signature = LIBSSH2_ALLOC(session, signature_maxlen);
+    if(!*signature) {
+        result = LIBSSH2_ERROR_ALLOC;
+        goto cleanup;
+    }
     signature_ptr = *signature;
 
-    _libssh2_store_bignum2_bytes(
-        &signature_ptr,
-        cng_signature,
-        cng_signature_len / 2);
-
-    _libssh2_store_bignum2_bytes(
-        &signature_ptr,
-        cng_signature + (cng_signature_len / 2),
-        cng_signature_len / 2);
+    if(!_libssh2_store_bignum2_bytes(&signature_ptr,
+                                     cng_signature,
+                                     cng_signature_len / 2) ||
+       !_libssh2_store_bignum2_bytes(&signature_ptr,
+                                     cng_signature + (cng_signature_len / 2),
+                                     cng_signature_len / 2)) {
+        result = LIBSSH2_ERROR_BUFFER_TOO_SMALL;
+        goto cleanup;
+    }
 
     *signature_len = signature_ptr - *signature;
 
 cleanup:
+    if(result != LIBSSH2_ERROR_NONE && *signature) {
+        LIBSSH2_FREE(session, *signature);
+        *signature = NULL;
+        *signature_len = 0;
+    }
+
     if(cng_signature) {
         free(cng_signature);
     }
@@ -2763,78 +2779,75 @@ _libssh2_wincng_pub_priv_keyfile_parse(LIBSSH2_SESSION *session,
         return -1;
     }
 
+    ret = -1;
 
     if(length == 9) { /* private RSA key */
         mthlen = 7;
         mth = LIBSSH2_ALLOC(session, mthlen);
-        if(mth) {
-            memcpy(mth, "ssh-rsa", mthlen);
-        }
-        else {
-            ret = -1;
-        }
+        if(!mth)
+            goto cleanup;
+        memcpy(mth, "ssh-rsa", mthlen);
 
+        if(rcbDecoded[2] > (32 * 1024) ||
+           rcbDecoded[1] > (32 * 1024))
+            goto cleanup;
 
         keylen = 4 + mthlen + 4 + rcbDecoded[2] + 4 + rcbDecoded[1];
         key = LIBSSH2_ALLOC(session, keylen);
-        if(key) {
-            offset = _libssh2_wincng_pub_priv_write(key, 0, mth, mthlen);
+        if(!key)
+            goto cleanup;
 
-            offset = _libssh2_wincng_pub_priv_write(key, offset,
-                                                    rpbDecoded[2],
-                                                    rcbDecoded[2]);
+        offset = _libssh2_wincng_pub_priv_write(key, 0, mth, mthlen);
 
-            _libssh2_wincng_pub_priv_write(key, offset,
-                                           rpbDecoded[1],
-                                           rcbDecoded[1]);
-        }
-        else {
-            ret = -1;
-        }
+        offset = _libssh2_wincng_pub_priv_write(key, offset,
+                                                rpbDecoded[2],
+                                                rcbDecoded[2]);
 
+        _libssh2_wincng_pub_priv_write(key, offset,
+                                       rpbDecoded[1],
+                                       rcbDecoded[1]);
+        ret = 0;
     }
     else if(length == 6) { /* private DSA key */
         mthlen = 7;
         mth = LIBSSH2_ALLOC(session, mthlen);
-        if(mth) {
-            memcpy(mth, "ssh-dss", mthlen);
-        }
-        else {
-            ret = -1;
-        }
+        if(!mth)
+            goto cleanup;
+        memcpy(mth, "ssh-dss", mthlen);
+
+        if(rcbDecoded[1] > (32 * 1024) ||
+           rcbDecoded[2] > (32 * 1024) ||
+           rcbDecoded[3] > (32 * 1024) ||
+           rcbDecoded[4] > (32 * 1024))
+            goto cleanup;
 
         keylen = 4 + mthlen + 4 + rcbDecoded[1] + 4 + rcbDecoded[2]
                             + 4 + rcbDecoded[3] + 4 + rcbDecoded[4];
         key = LIBSSH2_ALLOC(session, keylen);
-        if(key) {
-            offset = _libssh2_wincng_pub_priv_write(key, 0, mth, mthlen);
+        if(!key)
+            goto cleanup;
 
-            offset = _libssh2_wincng_pub_priv_write(key, offset,
-                                                    rpbDecoded[1],
-                                                    rcbDecoded[1]);
+        offset = _libssh2_wincng_pub_priv_write(key, 0, mth, mthlen);
 
-            offset = _libssh2_wincng_pub_priv_write(key, offset,
-                                                    rpbDecoded[2],
-                                                    rcbDecoded[2]);
+        offset = _libssh2_wincng_pub_priv_write(key, offset,
+                                                rpbDecoded[1],
+                                                rcbDecoded[1]);
 
-            offset = _libssh2_wincng_pub_priv_write(key, offset,
-                                                    rpbDecoded[3],
-                                                    rcbDecoded[3]);
+        offset = _libssh2_wincng_pub_priv_write(key, offset,
+                                                rpbDecoded[2],
+                                                rcbDecoded[2]);
 
-            _libssh2_wincng_pub_priv_write(key, offset,
-                                           rpbDecoded[4],
-                                           rcbDecoded[4]);
-        }
-        else {
-            ret = -1;
-        }
+        offset = _libssh2_wincng_pub_priv_write(key, offset,
+                                                rpbDecoded[3],
+                                                rcbDecoded[3]);
 
-    }
-    else {
-        ret = -1;
+        _libssh2_wincng_pub_priv_write(key, offset,
+                                       rpbDecoded[4],
+                                       rcbDecoded[4]);
+        ret = 0;
     }
 
-
+cleanup:
     for(index = 0; index < length; index++) {
         _libssh2_wincng_safe_free(rpbDecoded[index], rcbDecoded[index]);
         rpbDecoded[index] = NULL;
@@ -3213,6 +3226,23 @@ _libssh2_wincng_bignum_resize(_libssh2_bn *bn, ULONG length)
     return 0;
 }
 
+static void
+_libssh2_wincng_bignum_normalize(_libssh2_bn *bn)
+{
+    ULONG offset = 0;
+
+    if(!bn || !bn->bignum || !bn->length)
+        return;
+
+    while(!bn->bignum[offset] && offset + 1 < bn->length)
+        offset++;
+    if(offset > 0) {
+        memmove(bn->bignum, bn->bignum + offset, bn->length - offset);
+        _libssh2_explicit_zero(bn->bignum + bn->length - offset, offset);
+        bn->length -= offset;
+    }
+}
+
 static int
 _libssh2_wincng_bignum_rand(_libssh2_bn *rnd, int bits, int top, int bottom)
 {
@@ -3309,8 +3339,9 @@ _libssh2_wincng_bignum_mod_exp(_libssh2_bn *r,
 
                     _libssh2_wincng_safe_free(bignum, length);
 
-                    if(BCRYPT_SUCCESS(ret)) {
-                        _libssh2_wincng_bignum_resize(r, offset);
+                    if(BCRYPT_SUCCESS(ret) &&
+                       (!offset || _libssh2_wincng_bignum_resize(r, offset))) {
+                        ret = (NTSTATUS)STATUS_NO_MEMORY;
                     }
                 }
                 else
@@ -3487,7 +3518,7 @@ _libssh2_dh_key_pair(_libssh2_dh_ctx *dhctx, _libssh2_bn *public,
 {
     const int hasAlgDHwithKDF = _libssh2_wincng.hasAlgDHwithKDF;
 
-    if(group_order < 0)
+    if(group_order <= 0)
         return -1;
 
     while(_libssh2_wincng.hAlgDH && hasAlgDHwithKDF != -1) {
@@ -3618,6 +3649,7 @@ _libssh2_dh_key_pair(_libssh2_dh_ctx *dhctx, _libssh2_bn *public,
                                sizeof(*dh_key_blob) +
                                2 * dh_key_blob->cbKey,
                dh_key_blob->cbKey);
+        _libssh2_wincng_bignum_normalize(public);
 
         if(dh_key_blob->dwMagic == BCRYPT_DH_PRIVATE_MAGIC) {
             /* BCRYPT_DH_PRIVATE_BLOB additionally contains the Private data */
@@ -3663,6 +3695,71 @@ _libssh2_dh_key_pair(_libssh2_dh_ctx *dhctx, _libssh2_bn *public,
         return -1;
     if(_libssh2_wincng_bignum_mod_exp(public, g, dhctx->dh_privbn, p))
         return -1;
+    _libssh2_wincng_bignum_normalize(public);
+
+    return 0;
+}
+
+static int
+_libssh2_wincng_dh_validate(const _libssh2_bn *f, const _libssh2_bn *p)
+{
+    const unsigned char *fb, *pb, *q;
+    unsigned char *pm1;
+    ULONG flen, plen, pm1len, i, bits_set = 0;
+    int ret;
+
+    if(!f || !f->bignum || !p || !p->bignum)
+        return -4;
+
+    fb = f->bignum;
+    flen = f->length;
+    while(flen && !*fb) {
+        fb++;
+        flen--;
+    }
+    pb = p->bignum;
+    plen = p->length;
+    while(plen && !*pb) {
+        pb++;
+        plen--;
+    }
+
+    /* f <= 1 */
+    if(flen == 0 || (flen == 1 && fb[0] <= 1))
+        return -1;
+
+    /* f >= p - 1 */
+    if(plen == 0)
+        return -4;
+    pm1 = malloc(plen);
+    if(!pm1)
+        return -4;
+    memcpy(pm1, pb, plen);
+    for(i = plen; i-- > 0;) {
+        if(pm1[i]--)
+            break;
+    }
+    q = pm1;
+    pm1len = plen;
+    while(pm1len && !*q) {
+        q++;
+        pm1len--;
+    }
+    ret = (flen > pm1len ||
+           (flen == pm1len && memcmp(fb, q, flen) >= 0)) ? -2 : 0;
+    free(pm1);
+    if(ret)
+        return ret;
+
+    for(i = 0; i < flen; i++) {
+        unsigned char b = fb[i];
+        while(b) {
+            bits_set += (ULONG)(b & 1U);
+            b >>= 1;
+        }
+    }
+    if(bits_set < 4)
+        return -3;
 
     return 0;
 }
@@ -3675,6 +3772,9 @@ int
 _libssh2_dh_secret(_libssh2_dh_ctx *dhctx, _libssh2_bn *secret,
                    _libssh2_bn *f, _libssh2_bn *p)
 {
+    if(_libssh2_wincng_dh_validate(f, p))
+        return -1;
+
     if(_libssh2_wincng.hAlgDH && _libssh2_wincng.hasAlgDHwithKDF != -1 &&
        dhctx->dh_handle && dhctx->dh_params && f) {
         BCRYPT_KEY_HANDLE peer_public = NULL;
@@ -3774,6 +3874,8 @@ _libssh2_dh_secret(_libssh2_dh_ctx *dhctx, _libssh2_bn *secret,
             end--;
         }
 
+        _libssh2_wincng_bignum_normalize(secret);
+
         status = 0;
         _libssh2_wincng.hasAlgDHwithKDF = 1;
 
@@ -3796,7 +3898,11 @@ out:
 
 fb:
     /* Compute the shared secret */
-    return _libssh2_wincng_bignum_mod_exp(secret, f, dhctx->dh_privbn, p);
+    if(_libssh2_wincng_bignum_mod_exp(secret, f, dhctx->dh_privbn, p))
+        return -1;
+    _libssh2_wincng_bignum_normalize(secret);
+
+    return 0;
 }
 
 /* _libssh2_supported_key_sign_algorithms
